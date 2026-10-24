@@ -2,3 +2,7 @@
 	path = packages/maplibre_flutter_core/third_party/maplibre-native
 	url = https://github.com/maplibre/maplibre-native.git
 	shallow = true
+[submodule "packages/maplibre_flutter_web_gljs/third_party/maplibre-gl-js"]
+	path = packages/maplibre_flutter_web_gljs/third_party/maplibre-gl-js
+	url = https://github.com/maplibre/maplibre-gl-js.git
+	shallow = true

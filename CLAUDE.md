@@ -113,6 +113,14 @@ Opt-in renderer packages (§3), all working: `maplibre_flutter_android_sdk` (jni
   three (it is a feature, not a defect) and it would need reshaping — upstream would want a
   first-class `setRequestHeaders` on `ResourceOptions` rather than an `extern "C"` the embedder
   defines. Worth proposing as an issue first.
+- **Globe: FOLLOW upstream [maplibre-native#4533](https://github.com/maplibre/maplibre-native/pull/4533),
+  do not port it.** mbgl-core has no globe (a globe style renders Mercator); #4533 ports gl-js's
+  globe into the core on all four backends, behind `MLN_WITH_GLOBE`. Open, CI green, no approving
+  review as of 2026-10-24. Check its status when picking work up; when it merges, bump the core and
+  do our side — patches re-applied, a projection-aware projector, horizon occlusion for markers,
+  gesture re-check. gl-js's own implementation is readable in
+  `maplibre_flutter_web_gljs/third_party/maplibre-gl-js/src/geo/projection/`.
+  → `docs/decision-log.md` (2026-10-24).
 - ~~Known failing test: `"pinch zoom freezes its anchor…"`~~ — FIXED 2026-07-31, and it was never
   a stale test: two anchor fixes had collided and left a live touch bug where a two-finger pinch
   anchored on whichever finger moved last. `melos run test` had been red because of it, and

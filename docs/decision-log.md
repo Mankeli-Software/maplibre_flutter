@@ -2175,4 +2175,32 @@ nobody has open. One observation: a map created on the app's very first frame st
 ~420 ms in `vkCreateDevice` after a prewarm, likely the Intel driver busy with Flutter's own
 start; maps opened later saw ~10 ms.
 
+## 2026-10-24 — Globe: follow upstream #4533, do not port gl-js ourselves
+
+**Question.** mbgl-core has no globe: no globe or vertical-perspective projection, and
+`style/parser.cpp` never reads the style's `projection`, so a globe style renders as Mercator on
+every native tier. gl-js has had one since 5.0 (Jan 2025), readable in the new
+`packages/maplibre_flutter_web_gljs/third_party/maplibre-gl-js` submodule (pinned v5.24.0,
+`src/geo/projection/`). Should we port it into the core?
+
+**Decision.** No. [maplibre-native#4533](https://github.com/maplibre/maplibre-native/pull/4533)
+("render the map as a globe when the style sets projection", closes #3161) is exactly that port:
+gl-js's math as the spec, gl-js's render tests as the oracle, Metal/Vulkan/OpenGL/WebGPU, behind
+a `MLN_WITH_GLOBE` CMake flag. As of today it is +45k/−1.4k lines over 673 files and 100
+commits, CI green, mergeable, but **no approving review** (`REVIEW_REQUIRED`) and no milestone.
+Porting ourselves would duplicate months of work and leave us carrying a 45k-line engine fork as
+a patch — exactly what `patches/` is not for.
+
+**What we owe when it lands** (none of it is in the PR, because it is our side of the C ABI):
+re-apply our patches on the newer base (`metal-simulator-stencil-attachment` and
+`shared-vk-instance` touch what it touches); make the shim projector and the y-flip
+(CLAUDE.md §11) projection-aware; hide markers behind the horizon via its
+`isLocationOccluded`, exposed as an `is`-detected capability; and re-check the Dart gestures,
+since its drag/fling work lives in the iOS/Android SDKs we do not use. Web WASM gets it with the
+same core bump.
+
+**Follow it.** Watch #4533; a trial build pinned to one commit (e.g. `ff96700`, the 2026-10-23
+tested head — the branch moves daily) is worth doing before it merges, to list what breaks.
+Sky has its own PR, #4534.
+
 _Append new decisions here with date and rationale._

@@ -45,7 +45,9 @@ Two distinctions did carry their weight, so they survive as prose:
   invent it.
 - **Missing is not impossible.** mbgl clamps pitch to 60°; globe and sky are
   gl-js features MapLibre Native does not have. Those are engine limits and no
-  binding work changes them. Everything else absent is backlog. Keeping the two
+  binding work changes them — until upstream lands them: globe is
+  [maplibre-native#4533](https://github.com/maplibre/maplibre-native/pull/4533),
+  sky #4534, both open and **followed** (`docs/decision-log.md`, 2026-10-24). Everything else absent is backlog. Keeping the two
   apart is the only reason a backlog count means anything.
 
 ## The per-feature tables are gone — read the generated one
@@ -96,7 +98,8 @@ the ffigen bindings, so it cannot drift.
     risk from the rest of the surface.
 - **What "the engine cannot" means.** Pitch is clamped to 60° by mbgl; globe and
   sky are gl-js features MapLibre Native does not have. Those are engine limits,
-  not backlog, and no amount of binding work changes them.
+  not backlog, and no amount of binding work changes them. Globe becomes backlog
+  the day upstream #4533 merges; until then we follow it rather than port it.
 
 For what landed most recently and the ordered per-platform backlog, see
 **`docs/cross-platform-continuation.md`** and **`docs/api-parity-progress.md`**.
