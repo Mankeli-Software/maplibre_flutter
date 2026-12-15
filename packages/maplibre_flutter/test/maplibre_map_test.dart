@@ -400,13 +400,14 @@ void main() {
   });
 
   testWidgets(
-    'pinch zoom freezes its anchor and does not pan from focal drift',
+    'trackpad pinch freezes its anchor and does not pan from focal drift',
     (tester) async {
-      // Regression: a trackpad pinch on Windows/Linux arrives as a two-finger
-      // scale gesture whose focal centroid DRIFTS as the fingers spread (macOS
-      // reports the stable cursor). The desktop gesture layer must zoom about a
-      // FROZEN anchor and not pan by the drift — otherwise the map slides away
-      // from the cursor while zooming.
+      // Regression: a trackpad pinch on Windows/Linux arrives as a pan-zoom
+      // gesture whose focal centroid DRIFTS as the fingers spread (macOS
+      // reports the stable cursor). The gesture layer must zoom about a FROZEN
+      // anchor and not pan by the drift — otherwise the map slides away from
+      // the cursor while zooming. This is a TRACKPAD rule only: a touch pinch
+      // follows the fingers (see the test below).
       final platform = _FakePlatform(
         const TextureHandle(textureId: 9),
         gestures: true,
@@ -421,36 +422,34 @@ void main() {
       await tester.pumpAndSettle();
       final controller = platform.lastController! as _FakeGestureController;
 
-      // Two fingers start ~(400,300) (centroid), 100px apart, then spread to
-      // 300px (3x zoom) while the centroid slides up-left to ~(250,150).
-      final g1 = await tester.startGesture(const Offset(350, 300), pointer: 1);
-      final g2 = await tester.startGesture(const Offset(450, 300), pointer: 2);
+      // Starts at ~(400,300), zooms to 3x while the reported pan drifts the
+      // focal up-left by (-150,-150).
+      const start = Offset(400, 300);
+      final pad = TestPointer(2, PointerDeviceKind.trackpad);
+      await tester.sendEventToBinding(pad.panZoomStart(start));
       await tester.pump();
       const steps = 12;
       for (var i = 1; i <= steps; i++) {
         final t = i / steps;
-        final cx = 400 + (250 - 400) * t;
-        final cy = 300 + (150 - 300) * t;
-        final half = (100 + (300 - 100) * t) / 2;
-        await g1.moveTo(Offset(cx - half, cy));
-        await g2.moveTo(Offset(cx + half, cy));
+        await tester.sendEventToBinding(
+          pad.panZoomUpdate(
+            start,
+            pan: Offset(-150 * t, -150 * t),
+            scale: 1 + 2 * t,
+          ),
+        );
         await tester.pump();
       }
-      await g1.up();
-      await g2.up();
+      await tester.sendEventToBinding(pad.panZoomEnd());
       await tester.pump();
 
-      // The pinch zoomed.
       expect(controller.scaleCalls, isNotEmpty, reason: 'pinch should zoom');
-      // Every zoom is about the SAME anchor (frozen), not the drifting focal.
       final anchors = controller.scaleCalls.map((c) => c.anchor).toSet();
       expect(
         anchors.length,
         1,
         reason: 'zoom anchor must be frozen, not follow the drifting centroid',
       );
-      // The frozen anchor stayed near the START centroid (~400,300), not the
-      // drifted end (~250,150).
       final a = anchors.single;
       expect(
         a.dx,
@@ -462,7 +461,6 @@ void main() {
         greaterThan(260),
         reason: 'anchor near start y, not drifted',
       );
-      // No meaningful pan applied from the focal drift during the zoom.
       final totalPan = controller.moveCalls.fold<double>(
         0,
         (s, m) => s + m.dx.abs() + m.dy.abs(),
@@ -475,7 +473,87 @@ void main() {
     },
   );
 
-  // The three tests below, together with the touch pinch above, pin the zoom
+  testWidgets(
+    'touch pinch keeps panning with the fingers after it has zoomed',
+    (tester) async {
+      // Regression (iOS): pinch to zoom, then move both fingers without
+      // lifting them. The map must follow the fingers, as on every native map.
+      // It used to freeze the pan for the rest of the gesture once the scale
+      // had changed — a rule meant for trackpad focal drift — so a horizontal
+      // move did nothing. Asserted in ABSOLUTE directions (right is +x, down is
+      // +y), never only a round-trip (CLAUDE.md §7).
+      final platform = _FakePlatform(
+        const TextureHandle(textureId: 9),
+        gestures: true,
+      );
+      MapLibreFlutterPlatform.instance = platform;
+      await tester.pumpWidget(
+        const Directionality(
+          textDirection: TextDirection.ltr,
+          child: MapLibreMap(style: _style, options: _options),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final controller = platform.lastController! as _FakeGestureController;
+
+      // Off-centre, so a dropped anchor and a correct one differ.
+      var centre = const Offset(300, 250);
+      var half = 50.0;
+      final g1 = await tester.startGesture(
+        centre - Offset(half, 0),
+        pointer: 1,
+      );
+      final g2 = await tester.startGesture(
+        centre + Offset(half, 0),
+        pointer: 2,
+      );
+      await tester.pump();
+
+      // Phase 1: pinch out to 2x about a fixed centre.
+      for (var i = 1; i <= 8; i++) {
+        half = 50 + 50 * i / 8;
+        await g1.moveTo(centre - Offset(half, 0));
+        await g2.moveTo(centre + Offset(half, 0));
+        await tester.pump();
+      }
+      expect(controller.scaleCalls, isNotEmpty, reason: 'the pinch zoomed');
+
+      // Phase 2: keep the separation and drag both fingers right and down.
+      controller.moveCalls.clear();
+      controller.scaleCalls.clear();
+      const travel = Offset(80, 60);
+      const steps = 10;
+      final from = centre;
+      for (var i = 1; i <= steps; i++) {
+        centre = from + travel * (i / steps);
+        await g1.moveTo(centre - Offset(half, 0));
+        await g2.moveTo(centre + Offset(half, 0));
+        await tester.pump();
+      }
+      await g1.up();
+      await g2.up();
+      await tester.pump();
+
+      final pan = controller.moveCalls.fold<Offset>(
+        Offset.zero,
+        (s, m) => s + m,
+      );
+      // Moving one finger of the pair at a time makes the centroid step by
+      // half the move, so the total is exact once both have moved.
+      expect(pan.dx, closeTo(travel.dx, 1), reason: 'pans right with fingers');
+      expect(pan.dy, closeTo(travel.dy, 1), reason: 'pans DOWN with fingers');
+      // Any residual zoom is about the live focal, never a lagging one.
+      for (final c in controller.scaleCalls) {
+        expect(
+          (c.anchor - from).distance,
+          greaterThan(1),
+          reason: 'the zoom anchor follows the fingers during the drag',
+        );
+      }
+    },
+  );
+
+  // The three tests below, together with the trackpad pinch above, pin the zoom
   // anchor for every input shape that can reach it. They exist because the two
   // anchor rules in this file were fixed independently and the second silently
   // defeated the first: commit 55ee9d4 froze the anchor for the Windows/Linux
@@ -575,14 +653,15 @@ void main() {
     );
   });
 
-  testWidgets('a touch pinch anchors on one frozen point per gesture', (
+  testWidgets('a touch pinch anchors on the live centroid, never a finger', (
     tester,
   ) async {
     // The narrow regression guard for the anchor rule itself: on a touchscreen
     // there is no cursor, only PointerMoveEvents from both fingers, so anchoring
-    // on the last-moved pointer alternates between them every frame. Distinct
-    // from the drift test above, which also asserts the no-pan-while-zooming
-    // rule; this one isolates "exactly one anchor, and it is not a finger".
+    // on the last-moved pointer alternates between them every frame. A touch
+    // pinch instead zooms about the fingers' live centroid and pans by its
+    // drift, so the content between the fingers stays between them — the
+    // native-map behaviour (the trackpad drift test above is the exception).
     final platform = _FakePlatform(
       const TextureHandle(textureId: 9),
       gestures: true,
@@ -599,9 +678,8 @@ void main() {
 
     // Start centroid (600, 200) — clear of both other cases' anchors and of the
     // viewport centre. Only the RIGHT finger spreads, so the centroid drifts
-    // steadily rightward: an anchor that tracks the fingers ends up far from
-    // where the pinch began, and a symmetric fixture could not tell the two
-    // apart.
+    // steadily rightward: a finger anchor and a centroid anchor are far apart,
+    // which a symmetric fixture could not tell apart.
     const left = Offset(560, 200);
     const rightStart = Offset(640, 200);
     final f1 = await tester.startGesture(left, pointer: 11);
@@ -618,20 +696,18 @@ void main() {
     await tester.pump();
 
     expect(controller.scaleCalls, isNotEmpty, reason: 'touch pinch zooms');
-    final anchors = controller.scaleCalls.map((c) => c.anchor).toSet();
-    expect(anchors, hasLength(1), reason: 'one frozen anchor for the gesture');
-
-    // The bug anchored on whichever finger moved last — here, the right one at
-    // its ever-growing x. Assert the anchor is neither finger and stayed put
-    // near the pinch's origin while the centroid drifted ~120px away.
-    final anchor = anchors.single;
-    expect(anchor.dx, isNot(closeTo(left.dx, 5)));
-    expect(anchor.dx, isNot(closeTo(right.dx, 5)));
+    for (final c in controller.scaleCalls) {
+      // The centroid at that moment: midway between the fixed left finger and
+      // wherever the right one was. Never on either finger.
+      expect(c.anchor.dy, closeTo(left.dy, 0.5));
+      expect(c.anchor.dx, greaterThan(left.dx + 30), reason: 'not the left');
+      expect(c.anchor.dx, lessThan(right.dx - 30), reason: 'not the right');
+    }
+    // The last zoom is about the final centroid, not the starting one.
     expect(
-      anchor.dx,
-      closeTo((left.dx + rightStart.dx) / 2, 20),
-      reason:
-          'the anchor froze near the starting centroid, not the drifted one',
+      controller.scaleCalls.last.anchor.dx,
+      closeTo((left.dx + right.dx) / 2, 20),
+      reason: 'the anchor follows the live centroid',
     );
   });
 

@@ -1556,7 +1556,28 @@ class _DesktopMapGesturesState extends State<_DesktopMapGestures>
     // count: a two-finger drag with scale ≈ 1 is a pan and should still fling.
     final zooming = (details.scale - 1.0).abs() > 0.02;
 
-    if (zooming) {
+    // A TOUCH pinch (real fingers on a screen, not a trackpad pan-zoom) follows
+    // the fingers while it zooms: the point that was under them stays under
+    // them, so moving both fingers after a pinch pans the map. That is every
+    // native map's behaviour, and it is what the frozen trackpad anchor below
+    // broke on iOS — once the scale had changed, a two-finger move did nothing.
+    // A twist keeps its own frozen anchor, so rotate mode does not pan.
+    final touchPinch =
+        !_inTrackpadPanZoom &&
+        _pointers.length >= 2 &&
+        _mode != _GestureMode.rotate;
+
+    if (zooming && touchPinch) {
+      _gestureHadScale = true;
+      // Pan first, then zoom about the LIVE focal: the content under the
+      // previous focal moves to the new one, and scaling about it keeps it
+      // there. No velocity tracking — a gesture that zoomed never flings.
+      _zoomAnchor = focal;
+      if (_panAllowed && (dx != 0 || dy != 0)) {
+        _reportReason(MapCameraChangeReason.gesturePan);
+        widget.handler.moveBy(dx, dy);
+      }
+    } else if (zooming) {
       _gestureHadScale = true;
       // Freeze the zoom anchor: do NOT pan by the focal delta while zooming. On
       // Windows/Linux trackpads the focal centroid drifts as the fingers spread,
