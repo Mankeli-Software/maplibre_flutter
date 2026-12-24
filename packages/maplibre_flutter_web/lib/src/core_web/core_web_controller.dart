@@ -8,15 +8,25 @@
 ///
 /// This mirrors the structure of `MapLibreFlutterWebController` (the gl-js path):
 /// the engine renders into a `<canvas>` hosted by an `HtmlElementView`, built in
-/// the platform-view factory when the view mounts. The WASM/JS glue owns canvas
-/// pointer gestures (as gl-js does), so this implements
-/// [MapLibreMapPlatformController] only — no Dart gesture layer and no
-/// platform-interface change.
+/// the platform-view factory when the view mounts.
+///
+/// The WASM/JS glue owns canvas pointer gestures (as gl-js does), so this
+/// deliberately does NOT implement [MapLibreGestureHandler] or
+/// [MapLibreRotateHandler] — the widget only attaches its Dart gesture layer in
+/// the `TextureHandle` branch, so those would be dead code here. It does
+/// implement the projector, camera tick and style layers, which is what makes
+/// widget markers, engine layers and the typed style API reachable on web.
+///
+/// [MapLibreModelHost] is absent by necessity, not oversight: `MapLibreModel`
+/// takes a filesystem path the engine opens natively, and the Emscripten arm
+/// compiles neither the glTF reader nor the model layer
+/// (see docs/decision-log.md).
 library;
 
 import 'dart:async';
 import 'dart:js_interop';
-import 'dart:ui' show Size;
+import 'dart:typed_data';
+import 'dart:ui' show Offset, Size;
 import 'dart:ui_web' as ui_web;
 
 import 'package:maplibre_flutter_platform_interface/maplibre_flutter_platform_interface.dart';
@@ -31,7 +41,12 @@ const bool _continuous = bool.fromEnvironment(
   defaultValue: true,
 );
 
-class MapLibreCoreWebController implements MapLibreMapPlatformController {
+class MapLibreCoreWebController
+    with MapLibreCameraTickNotifier
+    implements
+        MapLibreMapPlatformController,
+        MapLibreMapProjector,
+        MapLibreStyleLayers {
   MapLibreCoreWebController._(this._viewType, this._initialCamera);
 
   static int _nextId = 0;
@@ -86,6 +101,20 @@ class MapLibreCoreWebController implements MapLibreMapPlatformController {
       map.onReady(
         (() {
           if (!controller._ready.isCompleted) controller._ready.complete();
+          // The first frame implies a transform exists; tick so any glued
+          // overlay reprojects from off-screen to its real position. Without
+          // this MapLibreMap(markers:) draws nothing until the camera moves —
+          // the same defect the four native tiers had.
+          controller.notifyCameraChanged();
+        }).toJS,
+      );
+
+      // Every camera change inside the module — including its own C++ gesture
+      // handlers, which the Dart gesture layer never sees — has to reach the
+      // overlay, or markers swim during a drag.
+      map.onCameraChanged(
+        (() {
+          if (!controller._disposed) controller.notifyCameraChanged();
         }).toJS,
       );
 
@@ -104,8 +133,13 @@ class MapLibreCoreWebController implements MapLibreMapPlatformController {
           if (m == null) return;
           final dpr = web.window.devicePixelRatio;
           final rect = canvas.getBoundingClientRect();
-          final w = rect.width * dpr;
-          final h = rect.height * dpr;
+          // LOGICAL (CSS) size. mbgl allocates its framebuffer as
+          // `Size * pixelRatio`, so multiplying here applied the ratio twice —
+          // at DPR 2 the framebuffer was 4x the canvas and only its bottom-left
+          // quadrant was blitted. Identical at DPR 1, which is the only
+          // configuration this tier has been run in.
+          final w = rect.width;
+          final h = rect.height;
           if (w >= 1 && h >= 1) m.resizeSync(w, h, dpr);
         }.toJS,
       );
@@ -167,22 +201,275 @@ class MapLibreCoreWebController implements MapLibreMapPlatformController {
   Future<void> setStyle(String styleUri) async => _map?.setStyle(styleUri);
 
   @override
-  Future<void> resize(Size size, double devicePixelRatio) async {
+  Future<void> resize(Size size) async {
     final map = _map;
     if (map == null || _disposed) return;
-    // The engine renders into the canvas backing store, which is sized in device
-    // pixels (the C ABI `mbl_map_resize` takes device pixels; `mbl_map_create`
-    // takes the ratio separately).
-    map.resize(
-      size.width * devicePixelRatio,
-      size.height * devicePixelRatio,
-      devicePixelRatio,
+    // LOGICAL points, matching the five native tiers. The ratio comes from the
+    // browser rather than from the platform interface — it sizes a DOM canvas
+    // backing store, so `window.devicePixelRatio` is the authority for it, and
+    // it is the number this controller already uses at creation.
+    //
+    // It only reaches the CANVAS. mbgl was constructed with the ratio it had
+    // then and has no setter (see MapOptions.pixelRatio), so a display-scale
+    // change leaves the engine rendering at the old ratio and this blit scales.
+    // Recreating the map is the only real fix, here as everywhere else.
+    map.resize(size.width, size.height, web.window.devicePixelRatio);
+  }
+
+  // --- MapLibreMapProjector -------------------------------------------------
+  //
+  // Screen positions are logical pixels, top-left origin — the same contract the
+  // native tiers meet. That only became true once the shim stopped treating
+  // mbgl's Size as device pixels; before that the space in the transform and the
+  // space on screen disagreed at any DPR but 1.
+  //
+  // No presented-vs-newest generation split here, and that is not an omission:
+  // on web the map, the frontend and the run loop all live on the browser main
+  // thread, so there is no render thread for the camera to run ahead of. The
+  // returned generation is a monotonic counter purely so callers can tell
+  // "projected" from "no transform yet" (0).
+  int _projGeneration = 0;
+
+  @override
+  int project(List<LatLng> points, List<Offset> out, {List<bool>? visible}) {
+    final map = _map;
+    if (map == null || _disposed || points.isEmpty) return 0;
+
+    final input = <JSNumber>[];
+    for (final p in points) {
+      input.add(p.latitude.toJS);
+      input.add(p.longitude.toJS);
+    }
+    final flat = map.projectBatch(input.toJS).toDart;
+    if (flat.length < points.length * 3) return 0;
+
+    for (var i = 0; i < points.length; i++) {
+      final x = (flat[i * 3]! as JSNumber).toDartDouble;
+      final y = (flat[i * 3 + 1]! as JSNumber).toDartDouble;
+      out[i] = Offset(x, y);
+      if (visible != null) {
+        visible[i] = (flat[i * 3 + 2]! as JSNumber).toDartInt != 0;
+      }
+    }
+    return ++_projGeneration;
+  }
+
+  @override
+  LatLng? unproject(Offset point) {
+    final map = _map;
+    if (map == null || _disposed) return null;
+    final o = map.unproject(point.dx, point.dy);
+    return LatLng(o.lat, o.lng);
+  }
+
+  // --- MapLibreStyleLayers --------------------------------------------------
+  //
+  // Guarded like the native tiers: a call after dispose must be inert, not a
+  // crash into a freed module.
+
+  @override
+  void addSourceJson(String id, String json) {
+    final map = _map;
+    if (map == null || _disposed) return;
+    final error = map.addSourceJson(id, json).toDart;
+    if (error.isNotEmpty) throw ArgumentError(error);
+  }
+
+  @override
+  void addLayerJson(String json, {String? beforeId}) {
+    final map = _map;
+    if (map == null || _disposed) return;
+    final error = map.addLayerJson(json, beforeId ?? '').toDart;
+    if (error.isNotEmpty) throw ArgumentError(error);
+  }
+
+  @override
+  void setSourceData(String sourceId, String data) =>
+      setGeoJsonData(sourceId, data);
+
+  @override
+  String? getSourceJson(String sourceId) => null;
+
+  @override
+  List<String>? getSourceIds() => null;
+
+  @override
+  void setGeoJsonData(String sourceId, String geoJson) {
+    final map = _map;
+    if (map == null || _disposed) return;
+    final error = map.setGeoJsonData(sourceId, geoJson).toDart;
+    if (error.isNotEmpty) throw ArgumentError(error);
+  }
+
+  // The WASM shim does not export these yet — the embind module predates them
+  // (stage 7.1 brings this tier up to the contract). Honest no-ops and nulls
+  // rather than a plausible-looking lie: an app can tell the difference through
+  // MapLibreCapabilities and the null returns, whereas a fabricated value would
+  // silently be wrong.
+
+  @override
+  bool setLayerProperty(String layerId, String name, String valueJson) => false;
+
+  @override
+  void moveLayer(String layerId, {String? beforeId}) {}
+
+  @override
+  String? getLayerProperty(String layerId, String name) => null;
+
+  @override
+  List<String>? getLayerIds() => null;
+
+  @override
+  String? getLayerJson(String layerId) => null;
+
+  @override
+  void removeLayer(String id) {
+    if (_disposed) return;
+    _map?.removeLayer(id);
+  }
+
+  @override
+  void removeSource(String id) {
+    if (_disposed) return;
+    _map?.removeSource(id);
+  }
+
+  @override
+  void addImage(
+    String id,
+    Uint8List rgba,
+    int width,
+    int height, {
+    double pixelRatio = 1.0,
+    bool sdf = false,
+  }) {
+    if (_disposed) return;
+    _map?.addImage(id, rgba.toJS, width, height, pixelRatio, sdf);
+  }
+
+  @override
+  bool? hasImage(String id) => null;
+
+  @override
+  List<String>? getImageIds() => null;
+
+  @override
+  void removeImage(String id) {
+    if (_disposed) return;
+    _map?.removeImage(id);
+  }
+
+  @override
+  void setTransitionOptions({
+    Duration? duration,
+    Duration? delay,
+    bool placementTransitions = true,
+  }) {
+    if (_disposed) return;
+    // Negative means "leave the style's own value", matching the C ABI.
+    _map?.setTransitionOptions(
+      duration?.inMilliseconds ?? -1,
+      delay?.inMilliseconds ?? -1,
+      placementTransitions,
     );
   }
 
   @override
+  String? queryRenderedFeaturesJson(
+    double minX,
+    double minY,
+    double maxX,
+    double maxY, {
+    List<String>? layerIds,
+    String? filterJson,
+  }) {
+    final map = _map;
+    if (map == null || _disposed) return null;
+    // NOT SUPPORTED HERE: filterJson. The embind module's query takes no filter,
+    // and adding one means new C++ in src/web/ that nothing currently compiles
+    // (CLAUDE.md §2 — the web WASM tier is the standing gap). Ignoring it would
+    // silently return MORE features than asked for, which is the one failure a
+    // caller cannot see, so refuse the query instead.
+    if (filterJson != null && filterJson.isNotEmpty) return null;
+    final ids = layerIds == null
+        ? null
+        : <JSString>[for (final id in layerIds) id.toJS].toJS;
+    final json = map.queryRenderedFeatures(minX, minY, maxX, maxY, ids).toDart;
+    return json.isEmpty ? null : json;
+  }
+
+  @override
+  Future<String?> queryRenderedFeaturesAsyncJson(
+    double minX,
+    double minY,
+    double maxX,
+    double maxY, {
+    List<String>? layerIds,
+    String? filterJson,
+  }) async => queryRenderedFeaturesJson(
+    minX,
+    minY,
+    maxX,
+    maxY,
+    layerIds: layerIds,
+    filterJson: filterJson,
+  );
+
+  @override
+  String? querySourceFeaturesJson(
+    String sourceId, {
+    List<String>? sourceLayers,
+    String? filterJson,
+  }) {
+    // Not exposed by the embind module — see queryRenderedFeaturesJson. Null
+    // means "could not ask", which is exactly right here.
+    return null;
+  }
+
+  // Feature state is not exposed by the embind module either (src/web/), so
+  // these are no-ops rather than a partial implementation that would look like
+  // it worked. → docs/api-parity-progress.md stage 7.1.
+  @override
+  void setFeatureStateJson(
+    String sourceId,
+    String featureId,
+    String stateJson, {
+    String? sourceLayer,
+  }) {}
+
+  @override
+  String? getFeatureStateJson(
+    String sourceId,
+    String featureId, {
+    String? sourceLayer,
+  }) => null;
+
+  @override
+  void removeFeatureState(
+    String sourceId, {
+    String? featureId,
+    String? sourceLayer,
+    String? stateKey,
+  }) {}
+
+  @override
+  int? getClusterExpansionZoom(String sourceId, int clusterId) => null;
+
+  @override
+  String? getClusterChildrenJson(String sourceId, int clusterId) => null;
+
+  @override
+  String? getClusterLeavesJson(
+    String sourceId,
+    int clusterId, {
+    int limit = 100,
+    int offset = 0,
+  }) => null;
+
+  @override
   Future<void> dispose() async {
     if (_disposed) return;
+    disposeCameraTick();
     _disposed = true;
     _resizeObserver?.disconnect();
     _resizeObserver = null;

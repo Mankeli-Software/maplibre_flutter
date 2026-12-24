@@ -4,7 +4,6 @@ import 'dart:typed_data';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:maplibre_flutter/maplibre_flutter.dart';
-import 'package:maplibre_flutter_platform_interface/maplibre_flutter_platform_interface.dart';
 
 /// Records the documents that reached the platform, so the generated JSON can
 /// be asserted verbatim rather than described.
@@ -22,6 +21,23 @@ class _RecordingLayers implements MapLibreStyleLayers {
     beforeIds.add(beforeId);
   }
 
+  /// Recorded source-data replacements.
+  final List<({String sourceId, String data})> sourceData = [];
+  String? sourceJsonResult;
+  List<String>? sourceIdsResult;
+
+  @override
+  void setSourceData(String sourceId, String data) {
+    sourceData.add((sourceId: sourceId, data: data));
+    lastData = data;
+  }
+
+  @override
+  String? getSourceJson(String sourceId) => sourceJsonResult;
+
+  @override
+  List<String>? getSourceIds() => sourceIdsResult;
+
   @override
   void setGeoJsonData(String sourceId, String geoJson) => lastData = geoJson;
   @override
@@ -38,9 +54,42 @@ class _RecordingLayers implements MapLibreStyleLayers {
     bool sdf = false,
   }) {}
   @override
+  bool? hasImage(String id) => null;
+  @override
+  List<String>? getImageIds() => null;
+
+  @override
   void removeImage(String id) {}
 
   ({Duration? duration, Duration? delay, bool placement})? transitions;
+
+  /// Recorded per-property mutations, so a test can assert the exact JSON.
+  final List<({String layerId, String name, String valueJson})> properties = [];
+  final List<({String layerId, String? beforeId})> moves = [];
+
+  /// Reads a test can steer.
+  String? propertyResult;
+  List<String>? layerIdsResult;
+  String? layerJsonResult;
+
+  @override
+  bool setLayerProperty(String layerId, String name, String valueJson) {
+    properties.add((layerId: layerId, name: name, valueJson: valueJson));
+    return true;
+  }
+
+  @override
+  void moveLayer(String layerId, {String? beforeId}) =>
+      moves.add((layerId: layerId, beforeId: beforeId));
+
+  @override
+  String? getLayerProperty(String layerId, String name) => propertyResult;
+
+  @override
+  List<String>? getLayerIds() => layerIdsResult;
+
+  @override
+  String? getLayerJson(String layerId) => layerJsonResult;
   @override
   void setTransitionOptions({
     Duration? duration,
@@ -58,6 +107,61 @@ class _RecordingLayers implements MapLibreStyleLayers {
     double maxX,
     double maxY, {
     List<String>? layerIds,
+    String? filterJson,
+  }) => null;
+
+  @override
+  Future<String?> queryRenderedFeaturesAsyncJson(
+    double minX,
+    double minY,
+    double maxX,
+    double maxY, {
+    List<String>? layerIds,
+    String? filterJson,
+  }) async => null;
+
+  @override
+  String? querySourceFeaturesJson(
+    String sourceId, {
+    List<String>? sourceLayers,
+    String? filterJson,
+  }) => null;
+
+  @override
+  void setFeatureStateJson(
+    String sourceId,
+    String featureId,
+    String stateJson, {
+    String? sourceLayer,
+  }) {}
+
+  @override
+  String? getFeatureStateJson(
+    String sourceId,
+    String featureId, {
+    String? sourceLayer,
+  }) => null;
+
+  @override
+  void removeFeatureState(
+    String sourceId, {
+    String? featureId,
+    String? sourceLayer,
+    String? stateKey,
+  }) {}
+
+  @override
+  int? getClusterExpansionZoom(String sourceId, int clusterId) => null;
+
+  @override
+  String? getClusterChildrenJson(String sourceId, int clusterId) => null;
+
+  @override
+  String? getClusterLeavesJson(
+    String sourceId,
+    int clusterId, {
+    int limit = 100,
+    int offset = 0,
   }) => null;
 }
 
@@ -371,6 +475,38 @@ void main() {
         throwsArgumentError,
       );
     });
+
+    test('the typed constructors emit RFC 7946 with no number rewriting', () {
+      // The style encoder turns 6.0 into 6; GeoJsonData deliberately opts out,
+      // because these bytes are the one path into mbgl's GeoJSON parser.
+      final feature = GeoJsonData.feature(
+        const GeoJsonFeature(
+          id: 'probe',
+          geometry: GeoJsonPoint(LatLng(60.45, 6)),
+        ),
+      );
+      expect(jsonEncode(feature.toJson()), contains('[6.0,60.45]'));
+      expect(jsonEncode(feature.toJson()), contains('"id":"probe"'));
+
+      final collection = GeoJsonData.featureCollection(
+        const GeoJsonFeatureCollection([
+          GeoJsonFeature(geometry: GeoJsonPoint(LatLng(60.45, 22.27))),
+        ]),
+      );
+      final decoded =
+          jsonDecode(jsonEncode(collection.toJson())) as Map<String, Object?>;
+      expect(decoded['type'], 'FeatureCollection');
+      expect((decoded['features']! as List), hasLength(1));
+
+      final geometry = GeoJsonData.geometry(
+        const GeoJsonLineString([LatLng(60.45, 22.27), LatLng(59.33, 18.06)]),
+      );
+      final line = geometry.toJson()! as Map<String, Object?>;
+      expect(line['type'], 'LineString');
+      // Absolute directions: the first vertex is the northern, eastern one,
+      // and GeoJSON puts longitude first.
+      expect((line['coordinates']! as List).first, [22.27, 60.45]);
+    });
   });
 
   group('value encoding', () {
@@ -457,7 +593,7 @@ void main() {
   group('controller', () {
     test('addLayer / addSource forward the encoded document', () {
       final rec = _RecordingLayers();
-      final layers = MapLibreLayersController()..attachTo(rec);
+      final layers = MapLibreStyleController()..attachTo(rec);
 
       layers
         ..addSource(
@@ -475,7 +611,7 @@ void main() {
     });
 
     test('addLayer / addSource are no-ops before attach', () {
-      final layers = MapLibreLayersController();
+      final layers = MapLibreStyleController();
       expect(
         () => layers
           ..addSource('s', const GeoJsonSource(data: GeoJsonData.url('u')))
@@ -491,9 +627,9 @@ void main() {
     // point of definition-of-done item 4 in docs/typed-style-api.md.
     test('unclustered: one source, one circle layer', () {
       final rec = _RecordingLayers();
-      final layers = MapLibreLayersController()..attachTo(rec);
+      final layers = MapLibreStyleController()..attachTo(rec);
 
-      layers.addPoints('pts', const [LatLng(60.45, 22.27)]);
+      layers.addCircleLayersFromPoints('pts', const [LatLng(60.45, 22.27)]);
 
       expect(
         rec.sources['pts'],
@@ -511,9 +647,11 @@ void main() {
 
     test('clustered: cluster options, complementary filters, step radius', () {
       final rec = _RecordingLayers();
-      final layers = MapLibreLayersController()..attachTo(rec);
+      final layers = MapLibreStyleController()..attachTo(rec);
 
-      layers.addPoints('c', const [LatLng(1, 2)], cluster: true);
+      layers.addCircleLayersFromPoints('c', const [
+        LatLng(1, 2),
+      ], cluster: true);
 
       expect(
         rec.sources['c'],
@@ -539,9 +677,9 @@ void main() {
 
     test('setPoints re-encodes the feature collection only', () {
       final rec = _RecordingLayers();
-      final layers = MapLibreLayersController()..attachTo(rec);
+      final layers = MapLibreStyleController()..attachTo(rec);
 
-      layers.setPoints('p', const [LatLng(1, 2)]);
+      layers.setPointsData('p', const [LatLng(1, 2)]);
 
       expect(
         rec.lastData,

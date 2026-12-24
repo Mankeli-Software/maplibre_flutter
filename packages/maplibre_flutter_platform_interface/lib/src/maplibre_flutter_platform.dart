@@ -2,6 +2,9 @@ import 'package:plugin_platform_interface/plugin_platform_interface.dart';
 
 import 'maplibre_map_controller.dart';
 import 'map_options.dart';
+import 'offline_store.dart';
+import 'tile_server.dart';
+import 'snapshot.dart';
 
 /// The interface every platform implementation of `maplibre_flutter` extends.
 ///
@@ -51,4 +54,63 @@ abstract class MapLibreFlutterPlatform extends PlatformInterface {
   }) {
     throw UnimplementedError('createMap() has not been implemented.');
   }
+
+  /// Configures process-wide resources, before the first map exists.
+  ///
+  /// Returns false when the tier cannot do it, or when it is too late — see
+  /// `MapLibreSettings.configure`, which is the app-facing form and carries the
+  /// full explanation.
+  ///
+  /// Default: false. A tier that has no configurable cache must say so rather
+  /// than silently accepting the call, or an app cannot tell "configured" from
+  /// "ignored".
+  bool configureResources({
+    String? cachePath,
+    int? maximumCacheBytes,
+    String? apiKey,
+    MapLibreTileServer? tileServer,
+  }) => false;
+
+  /// Extra HTTP request headers, scoped by URL prefix. Replace-all.
+  ///
+  /// Returns false when the tier cannot do it, or when a header name or value
+  /// is not sendable — and then NOTHING changed. See
+  /// `MapLibreSettings.setHttpHeaders` for the full contract.
+  bool setHttpHeaders(Map<String, Map<String, String>> rulesByUrlPrefix) =>
+      false;
+
+  /// Rewrites every resource URL before it is fetched. Null removes it.
+  ///
+  /// Returns false on a tier that cannot do it. See
+  /// `MapLibreSettings.setRequestTransform` for the full contract.
+  bool setRequestTransform(
+    String Function(MapLibreResourceKind kind, String url)? transform,
+  ) => false;
+
+  /// The cache path in force, or null on a tier that has no cache. `:memory:`
+  /// means there IS no persistent cache.
+  String? get cachePath => null;
+
+  /// Starts the engine's one-time GPU setup ahead of the first map. Returns
+  /// false on a tier with nothing to warm. See `MapLibreSettings.prewarm`.
+  bool prewarm() => false;
+
+  /// Drops what [prewarm] held. See `MapLibreSettings.clearPrewarmedResources`.
+  void clearPrewarmedResources() {}
+
+  /// Downloading and managing offline regions, or null on a tier that cannot.
+  ///
+  /// A capability object rather than a dozen methods on this class (CLAUDE.md
+  /// §3): offline is a large, self-contained surface, and a tier that has no
+  /// persistent database — the web tiers today — should say so once instead of
+  /// stubbing every call.
+  MapLibreOfflineStore? get offlineStore => null;
+
+  /// Renders a style to an image WITHOUT a map on screen — Apple
+  /// `MLNMapSnapshotter`.
+  ///
+  /// Null on a renderer that cannot do it. Throws nothing: a snapshot is a
+  /// best-effort product, and a caller that wanted an image is better served by
+  /// "no image" than by an exception from a background render.
+  Future<MapSnapshot?> takeSnapshot(MapSnapshotOptions options) async => null;
 }

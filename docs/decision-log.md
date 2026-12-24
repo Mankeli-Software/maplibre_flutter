@@ -1598,4 +1598,609 @@ Finnish nautical chart). Its swept-depth labels use `symbol-placement: line-cent
   the measurement can self-test: if a fitted angle is not a multiple of 15, the tool refuses to
   report a verdict. Build the self-check before trusting the measurement.
 
+## 2026-07-31 — Cross-platform parity push: verification floor first, then iOS, then the GL tiers
+
+Bringing Android, iOS, Windows, Linux and Web to parity with macOS, and adding the missing
+rotate/tilt gesture. The audit that opened this work measured the gap from source rather than
+from `FEATURE_MATRIX.md`, and the docs turned out to be wrong in **both** directions.
+
+### The capability gap was smaller than documented, and iOS was the cheapest tier, not the dearest
+
+`MapLibreModelHost` was the **only** missing capability on the four non-macOS native tiers.
+Projector, camera tick, style layers, transitions and queries were all genuinely written — just
+unrun. And the continuation doc's recommended order of attack ("Linux (GL) first, the patch edits
+are smallest there") was backwards: `src/CMakeLists.txt` puts the model and glTF sources in
+`_shim_sources` before any platform branch, `hook/build.dart` applies every patch with no OS gate,
+and **iOS runs the same Metal backend as macOS** — so the two patches the docs called "macOS-only"
+already applied to it and 3D on iOS was pure Dart forwarding. iOS is also the one non-macOS tier
+that can be verified today, on an Apple-Silicon Simulator.
+
+### Four defects that made the verification loop unable to report anything
+
+Fixed before any parity work, because each would have let a blind port ship "verified":
+
+1. **`melos run test` was red**, and `failFast` cancelled the three other test-bearing packages —
+   so CI's regen-diff gates, which run after it, could never have fired. Root cause was a **live
+   touch bug**, not a stale test: two anchor fixes collided (55ee9d4 froze the pinch anchor for
+   the Windows/Linux focal drift; 1963302 then made it follow the cursor for the GTK offset), and
+   since a real pinch always produces pointer moves, the frozen anchor became dead code on every
+   path. On a touchscreen there is no cursor at all, so the anchor alternated between the two
+   fingers. Gated on `_inTrackpadPanZoom || _pointers.length <= 1` — both halves load-bearing,
+   because they disagree exactly where it matters and agree on macOS, the only tier we can run.
+2. **The native harness did not compile** (`proj_probe`/`model_harness` called the projection C ABI
+   with the pre-`generation` arity), so every "verify with the harness" plan was dead on arrival.
+3. **3D models aborted the process at exit** — SIGABRT, *after* printing ALL CHECKS PASSED.
+   Uploaded textures hung off the **global** mesh cache, outlived every map, and were released at
+   static-destruction time with the gfx context already gone. Split it: the parsed mesh stays
+   global (the expensive part), the textures moved to `MblMap::gpuByPath` and are released on the
+   render thread inside a `BackendScope`. This was a real crash-on-exit for any app drawing a
+   model, plus a latent cross-context sharing bug with two map widgets.
+4. **`hook/build.dart` did not declare the model/glTF sources or `patches/`** as build inputs, so
+   editing any of them silently reused the previous dylib. Compounded by the marker check, which
+   skips a patch already present — a patch edit also needs a submodule reset.
+
+### The GL attribute-order bug — three auditors, one line, every model wrong
+
+`ShaderProgramGL::create` indexes the attribute table **by GL attribute location**
+(`assert(attributesInfo[location].name == name)`). The lighting patch inserted `a_normal` at vector
+index 1 while the shader declares `location 1 = a_uv, 2 = a_normal`, so texcoords fed `a_normal`
+and normals fed `a_uv` on every GL model draw — Linux, Android **and** the future web-WASM arm.
+Debug aborts on the assert; Release renders garbage silently. Not "an unverified mirror of the
+Metal edit" as the patch header claimed: wrong, and it would have shipped.
+
+Also guarded `normalize(vec3(0))` in all four backend shaders. `GeometryVertex::normal` defaults to
+`{0,0,0}` and its comment claimed "Zero is legal and yields flat ambient shading" — untrue by
+construction; Metal survives only because MSL `saturate` collapses NaN to 0, and GLSL's
+`clamp(NaN,0,1)` is undefined. `mblMakeTestPyramid` never set normals, so the one mesh every
+harness draws was exactly the degenerate case.
+
+### GL 3D stencil: evaluated, deliberately NOT patched
+
+Same *shape* as `metal-custom-drawable-3d-depth.patch`. `gl/drawable_gl.cpp` skips stencil when
+`is3D` ("handled by the layer group"), but `gl/layer_group_gl.cpp` computes `features3d`/`stencil3d`
+only **inside** `if (stencilTiles && !stencilTiles->empty())` — and a `CustomDrawableLayer` never
+has stencil tiles. So a 3D custom drawable on GL inherits whatever stencil state the previous draw
+left, rather than a defined one. Vulkan does not have this: `vulkan/drawable.cpp` handles `is3D`
+itself via `parameters.stencilModeFor3D()`.
+
+Not patched, for two reasons. The consequence depends on the leftover state — if it is
+`disabled()` the model draws correctly, so the model may well render fine without any change; and
+stacking a second speculative patch on top of the attribute-order fix would make neither
+diagnosable. **Decide it with a GL run** (Mesa/llvmpipe via `docker/run-render-test.sh`), which
+could not be done here because docker was not available on the authoring machine.
+
+### Duplication over abstraction for the model host, on purpose
+
+The review asked for a shared mixin instead of four copies. Neither candidate home works:
+`maplibre_flutter_core` is pure Dart and the repaint pump needs a Flutter `Ticker` — adding Flutter
+there would also break `melos run test:native`, whose package filter is `flutter: false` — while
+the platform interface has no dependency on core and would have to restate the core's entire model
+API to express the mixin's requirements. Four copies of ~70 lines of pass-through, held together by
+one conformance suite that runs the same assertions against every tier, is the better trade. **The
+suite is what makes the duplication safe**, and flipping a tier's `models: true` is what proves its
+port landed rather than merely compiled.
+
+### The device-free floor, and what it caught immediately
+
+CLAUDE.md §7 layer 2 ("each platform wrapper with its generated bindings mocked") existed only as a
+sentence — implemented zero times for zero platforms, macOS included. Every fake in the repo
+implemented the *platform interface*, one level above the FFI wrapper. Added `RecordingCoreMap`
+(`maplibre_flutter_core/lib/testing.dart`, pure Dart) plus a `forTesting` constructor per
+controller, and one conformance suite in `maplibre_flutter` — the only package depending on all
+five platform packages, which is also why it is one suite and not five.
+
+On its first run it found that **`setStyle` had no dispose guard on any of the five**, unlike every
+other forward; the core throws `StateError` once disposed and the widget pushes its declarative
+`style` prop from `didUpdateWidget`, which can land during teardown. It also confirmed the
+first-frame `notifyCameraChanged()` was **macOS-only**, which meant `MapLibreMap(markers:)` rendered
+nothing at all on the other four tiers until something else moved the camera — invisible after the
+first pan, and invisible in all three integration tests, which move the camera as their first act.
+
+**LESSON (§11 again):** three of the guards written for this push were wrong on the first attempt,
+and every time the *instrument* was wrong, not the code under test. The `visible`-at-pitch guard
+assumed points behind a pitched camera lie to the north (web mercator is a flat plane — they lie
+south, behind the tilted viewer); the model-harness palette check asserted all four pyramid faces
+in one frame (at most two faces of a pyramid are ever visible); and its colour classifier read
+RGBA when `mbl_map_copy_frame` emits **BGRA**, which silently matched only green, the one target
+symmetric under an R/B swap. Verify the instrument against a known-good and a known-bad case
+before trusting its verdict.
+
+## 2026-07-31 — Two design questions the parity audit deadlocked on, settled
+
+Two items came back from the audit with two auditors proposing opposite things. Both are public-API
+decisions rather than defects, so recording the call here per §3/§12.
+
+### 1. A style load drops app-added layers. Add an EVENT; do not silently re-add them.
+
+mbgl replaces the layer list on every style load, so every source and layer an app added is gone.
+The shim already re-asserts transition options and re-adds *models* from
+`onDidFinishLoadingStyle` — models are our own abstraction over `CustomDrawableLayer`, so we own
+their lifetime — but app-added layers are the app's, and there is **no signal** that they vanished.
+The example papers over it with a hardcoded `Future.delayed(700ms)`, and the new iOS integration
+test hit the same race: adding a layer right after `onReady` loses it, because `onReady` fires on
+the first FRAME, which can precede the style completing.
+
+One auditor proposed re-injecting app layers in C++ from `onDidFinishLoadingStyle`. **Rejected.**
+It would make the five native tiers diverge from both web tiers *and* from upstream
+maplibre-gl-js, whose `setStyle` drops runtime layers identically — so it would break parity rather
+than restore it — and it would resurrect layers an app deliberately removed before a style swap.
+There is also no correct answer for ordering: `beforeId` may name a layer the new style does not
+have.
+
+**Decision: extend the contract with a style-loaded event** (a `MapLibreStyleEvents` capability,
+feature-detected like the others), so an app can re-apply its own layers deterministically instead
+of guessing with a delay. That keeps every tier on the same semantics as gl-js. NOT YET
+IMPLEMENTED — it is a contract addition touching all seven tiers, and CLAUDE.md is explicit that
+interface churn is the most expensive kind, so it wants its own change rather than being smuggled
+into a parity push. Until then the workaround is documented where it bites: the iOS integration
+test explains the race at the call site.
+
+### 2. `PointerInterceptor` for markers over a DOM map. Keep the existing decision.
+
+Filed three times with three different scopes, and one version proposed reversing the 2026-06
+decision above (`pointer_interceptor` is for OVERLAYS, not the map; it was deliberately added to
+the *example*, not the app-facing package).
+
+**Decision: keep it.** Widget markers are drawn in the Flutter overlay above the platform view, so
+on the DOM-backed tiers they are subject to the same rule as any other control drawn over the map —
+which is the app's concern and is already demonstrated in the example. Pulling
+`pointer_interceptor` into `maplibre_flutter` would add a dependency every native tier pays for and
+never uses, to solve a problem only two web tiers have, and only for apps that put interactive
+widgets over the map. Revisit if and when web markers are actually wired (they are not: neither web
+tier implements `MapLibreMapProjector`, so there is no marker overlay on web at all today) — at
+which point it can be measured rather than predicted.
+
+### 3. 3D models on web: deferred, with the reason recorded rather than a bare ❌.
+
+`MapLibreModel.assetPath` is documented as a real filesystem path — the engine opens it natively —
+and web has no filesystem. The Emscripten arm also compiles neither the glTF reader nor the model
+layer (`web/CMakeLists.txt` builds one translation unit). Giving web models a route needs a
+bytes-based model API on the contract *plus* those sources in the WASM build; it is not a wiring
+gap. The example now says so at the point of failure instead of handing over a path that could
+never be opened.
+
+## 2026-08-01 — CI stays `workflow_dispatch`-only; the jobs land anyway
+
+The parity push enabled the `push` / `pull_request` triggers in `ci.yml`, on the reasoning that
+the regen-diff gates had never once fired and four platforms had no automated coverage of their
+native code at all. **Reverted at the maintainer's direction** — the cost review that disabled
+them has not concluded, and that decision was not the parity push's to make.
+
+What is kept: every job. `ios`, `android`, `linux`, `windows` (compile gates for the four tiers
+that cannot be run on hardware here), `web-wasm` (the only thing anywhere that compiles the
+Emscripten module), plus `test:harness` and `verify:podspecs` on the macOS job. They are written,
+correct as far as static checking goes, and one click away in the Actions tab.
+
+What that costs, stated so it is not forgotten: committed codegen can drift silently, and
+`dart analyze` remains the only automated check over four platforms' Swift, Kotlin, C++ and CMake.
+Run the workflow by hand after a core bump or a change to a native tier.
+
+No runs were triggered by the branch push, incidentally — the trigger was scoped to
+`push: branches: [main]` plus `pull_request`, and a feature branch with no PR matches neither.
+
+## 2026-08-01 — The iOS-Simulator tile seams were never a "translation quirk": mbgl never attaches the stencil buffer there
+
+Reported as doubled grey lines on every tile seam in the Carta Polaris PoC on the iPhone-17
+Simulator, and suspected to be a regression from the parity push. **It is neither a regression
+nor a simulator rendering quirk — it is a real upstream mbgl bug, and it is now fixed.**
+
+**What the pixels said.** Measured off the Simulator screenshot rather than eyeballed: two
+near-vertical lines at x=563.2/576.7 and two near-horizontal at y=1827.3/1840.8, spacing
+**13.48 px in both axes** (and identical at every band sampled), on a tile pitch of ~1739 px.
+Each pair straddles the boundary symmetrically at ±6.74 px, each line hard-edged on the OUTSIDE
+and antialiased on the INSIDE, with the fill between them **bit-identical** to the fill outside.
+That geometry is not a duplicated scene and not a per-line casing — it is two tiles each drawing
+their clip-BUFFER overhang into the other, i.e. tile clipping masks doing nothing.
+
+**Root cause**, all upstream, all `TARGET_OS_SIMULATOR`-gated:
+
+1. `mtl::HeadlessBackend` (platform/default, line 22) asks for an offscreen texture with depth
+   **and stencil**.
+2. `mtl::OffscreenTextureResource` builds the stencil texture inside `#if !TARGET_OS_SIMULATOR`
+   — deliberately, because Metal requires a pipeline's depth and stencil attachment formats to
+   match, which is precisely why the DEPTH texture is allocated as the combined
+   `PixelFormatDepth32Float_Stencil8` there (`Texture2D::getMetalPixelFormat`).
+3. But `bind()` only ever sets `stencilAttachment` from `stencilTexture`. Those combined stencil
+   bits are never attached, so the attachment's texture is nil.
+4. `Context::makeDepthStencilState` guards with `if (stencilTarget->texture())` — false — so **no
+   stencil descriptor is applied to any state**, and every stencil test passes.
+5. `renderTileClippingMasks` therefore clips nothing. Same-colour fills hide it; geometry lying
+   along the tile-clip edge (a `fill-outline-color`, a polygon boundary) is drawn on both sides
+   of every boundary. Hence a pair of seam lines ~2x the tile buffer apart.
+
+**This supersedes the 2026-06-19 finding** that recorded the faint 1-px sim seams as "a simulator
+Metal-translation quirk … no mbgl `mtl::HeadlessBackend` patch needed". That bisect was sound as
+far as it went (macOS headless clean, iOS on-screen clean, all four present configs identical) but
+it stopped at *which tier*, never asking what the simulator `#if`s exclude. Same root cause; the
+sea-chart style just makes it obvious where demotiles only showed hairlines.
+
+**Proof, on macOS, with no device.** Forcing both simulator `#if`s on (the `offscreen_texture`
+stencil skip and the `texture2d` combined format) and rendering Liberty at z14:
+
+| build | vs the correct frame |
+| --- | --- |
+| simulator conditions, unfixed | **2.05 % of pixels differ**, concentrated in exactly one 16-px band per tile boundary (x≈412, y≈93) |
+| simulator conditions + the fix | **0 pixels differ** (max channel delta 1) |
+| macOS with the patch applied | **0 pixels differ** — the new branch is dead off-Simulator |
+
+**The fix**: `patches/metal-simulator-stencil-attachment.patch`, marker `MBL_SIM_STENCIL_ATTACHMENT`
+— attach the combined depth texture as the stencil attachment when no separate stencil texture
+exists. Simulator-only by construction. Verified to apply to a pristine submodule.
+**Upstream-PR candidate**, alongside the text-centring patch — written up with evidence images,
+measurements and the submission TODO in `docs/upstream-simulator-stencil/`.
+
+**Not from this branch, and worth being precise about why:** the submodule pin is byte-identical
+between `main` and `HEAD` (`git diff main...HEAD -- third_party/maplibre-native` is empty) and no
+patch of ours touches `offscreen_texture.cpp`. What changed was visibility, not behaviour.
+
+### Found in the same pass: `_isShove` thresholded the raw wrapped rotation (this one IS from the branch)
+
+`maplibre_map.dart:805` compared `details.rotation` against the rotate deadzone — the exact trap
+§11 documents and that the rotate latch 40 lines below already avoids by using the unwrapped
+`_rotationAccum`. Flutter derives that value from `atan2` differences, so the first update of any
+two-finger gesture can report ~-6.2 rad; any shove whose fingers were not parallel to the pixel was
+rejected outright, making **shove-to-tilt unusable on a device while every test stayed green** —
+the existing test moves both fingers by identical deltas, pinning `rotation` at exactly 0.0.
+Fixed to use `_rotationAccum`, plus a regression test that puts one finger a single pixel out of
+step. Introduced by `6f9fc7e`.
+
+### Reported, deliberately NOT changed: the rotate deadzone leaves a residual bearing
+
+Once the rotate mode latches, per-frame deltas are applied from the latch frame on, so the
+deadzone slop is never given back: a pinch that grazes 8° and ends just past it leaves a permanent
+sub-degree bearing. The Simulator screenshot was at **+0.33°** with no rotation intended, which is
+exactly this. It is a behavioural choice (subtract-the-deadzone vs clamp-the-deadzone), not an
+unambiguous defect, and gesture feel is still pending the native-feel A/B — so it is recorded here
+rather than changed unasked.
+
+## 2026-08-01 — The API naming policy, settled once so it is not re-litigated per feature
+
+Stage 0 of the API-parity effort (`docs/api-parity-progress.md`). No code — the deliverable is a
+decision. The policy itself is now operative guidance in **CLAUDE.md §9**; this entry records *why*
+each call went the way it did, and what was rejected.
+
+**The problem it solves.** We have three canonical upstreams — maplibre-gl-js, the MapLibre Apple
+SDK 6.27.0 and the Android SDK — plus mbgl underneath, and they disagree constantly (`bearing` vs
+`direction` vs `heading`; `pitch` vs `tilt`; `LngLatBounds` vs `LatLngBounds` vs
+`MLNCoordinateBounds`; `around` vs `anchor`). Deciding per feature is exactly how this codebase
+ended up shipping `getPosition()` next to `setGeoJsonData` next to `addPoints` — three vocabularies
+on one object. Every one of those is cheap to fix now and breaking after 1.0.
+
+### The four calls
+
+1. **gl-js wins the verbs.** It is the only upstream whose vocabulary is style-spec-adjacent and
+   complete — `jumpTo`/`easeTo`/`flyTo`, `moveLayer`, `setPaintProperty`, `setFilter`, `setData`,
+   `queryRenderedFeatures`, `setMinZoom`. Apple hand-writes wrappers that drift from the spec;
+   Android renames spec concepts (`tilt`).
+2. **mbgl/Android win the nouns, against gl-js.** `LatLng`/`LatLngBounds(southwest:, northeast:)`,
+   never `LngLat`. Our point type is already `LatLng(lat, lng)` and §11 names axis order the #1 bug
+   class in the project — importing gl-js's lng-first name would re-open it for a cosmetic win.
+   Same reasoning for `anchor` over gl-js's `around`: mbgl says anchor (`camera.hpp:69`) and so does
+   every line of our own shim (`mbl_map_rotate_by(…, anchor_x, anchor_y)`).
+3. **Android `UiSettings` wins the gesture toggles — and the spec contradicted itself here.**
+   `docs/api-parity-binding-spec.md:241` says commit to the Android vocabulary; its gestures-domain
+   naming section (`:2934`) says the opposite, choosing gl-js's `MapOptions` keys in a
+   `MapGestureSettings` prop. Settled for **Android**: gl-js's names are DOM-input-flavoured
+   (`scrollZoom`, `boxZoom`, `dragRotate` mean nothing on a phone), we already ship
+   `rotateGesturesEnabled`/`tiltGesturesEnabled`, and both `google_maps_flutter` and `maplibre_gl`
+   — the plugin we intend to displace, so the plugin apps migrate *from* — have converged on
+   `…GesturesEnabled`. The gl-js argument that survives is granularity, not naming: its
+   decomposition is genuinely finer than Android's single `zoomGesturesEnabled` (which lumps pinch,
+   double-tap, quick-zoom and wheel). So the rule is *split with the same suffix scheme*
+   (`doubleTapZoomEnabled`, `quickZoomEnabled`) rather than importing a gl-js handler name later.
+4. **Apple shapes fill the holes gl-js has no words for**: offline, snapshotter, location,
+   tile-server/auth, camera-change reason. For auth the *container* is Apple/Android-shaped (a
+   static, apply-before-first-map surface) on engine evidence rather than taste —
+   `FileSourceManager::getFileSource` caches file sources by the `(type, ResourceOptions)` tuple, so
+   a per-map API key would silently mint a second `OnlineFileSource` and a second ambient-cache DB
+   per map. The *members* keep gl-js names (`apiKey`, `transformRequest`).
+
+Plus a fifth that was never in doubt but is now written down: **Flutter's own value types at every
+boundary** — `Duration`, `Color`, `Rect`, `Offset`, `EdgeInsets`, `Alignment`, `Curve`, `Size` —
+because they are types the user already owns and `dart analyze` can check, where upstream's strings
+and millisecond ints are artefacts of JS and ObjC.
+
+### Three adaptations recorded as choices, not accidents
+
+`on('move')` → a `Listenable`, because a `Stream` forces a rebuild per tick at 60–120 Hz and the
+marker overlay consumes it through `Flow(repaint:)`. `on('error')` → `Stream<MapLibreError>` over a
+sealed type, so failures are exhaustively switchable. gl-js's nine `anchor` strings → `Alignment`.
+That last one leaves the word `anchor` carrying two meanings — a marker's `Alignment` and the
+camera's pixel pivot — which is deliberate and documented rather than resolved by renaming one.
+
+### What was explicitly not done
+
+The six renames (`move` → `jumpTo`/`easeTo`/`flyTo`, `getPosition` → `getCamera`, `layers` →
+`style`, `setGeoJsonData` → `setSourceData`, `MapLibreQueriedFeature` → `QueriedFeature`,
+`addPoints` → a recipe name) are **decided and scheduled, not executed** — each belongs with the
+stage that grows that surface, and each ships with a `@Deprecated` alias for one release. The
+operative half of that decision is the constraint it puts on the intervening stages: no new API may
+be added under the old vocabulary.
+
+## 2026-08-01 — Offline regions, and the third upstream patch we carry
+
+`mbgl-core` cannot download an offline region under its own default tile server
+configuration: it aborts the process. That is the finding, and it is why offline took two
+attempts.
+
+**The mechanism.** `util::mapbox::createTokenMap` builds a `std::regex` out of a
+`TileServerOptions` URL template, replacing the five tokens it knows with a capture group and
+leaving the rest of the template as literal text — unescaped. In the ECMAScript grammar an
+unescaped `{` opens a quantifier, so a template with a brace that is not one of those five names
+is a syntax error rather than a brace. `MapLibreConfiguration()` — which is what
+`TileServerOptions::DefaultConfiguration()` returns — has two: the glyphs template
+`/font/{fontstack}/{start}-{end}.pbf` and the sprites template `/{path}/sprite{scale}.{format}`.
+The resulting `regex_error(error_badbrace)` is raised on mbgl's file-source thread, from
+`OfflineDownload::activateDownload`, where nothing catches it. Mapbox and MapTiler happen to use
+only the five known tokens, which is why this has survived: most SDK users configure one of those.
+
+**Why the patch touches two functions and not one.** Escaping `createTokenMap` alone converts the
+abort into a silent wrong answer. `isNormalizedSourceURL` is the gate that decides whether
+`createTokenMap` runs, and it recognised ANY `{...}` while the extractor recognises five names —
+so the MapLibre glyphs template passed the gate and came back with an empty map, and
+`canonicalizeGlyphURL` rebuilt the URL out of that nothing: every glyph range in the style becomes
+the literal string `maplibre://fonts`. **The two functions disagreeing about what a token is IS
+the bug**; the crash is one symptom of it. Both now compile the template through one helper.
+
+**It ships with its test, which the other two upstream patches do not.**
+`src/offline_url_probe.cpp` (ctest label `hermetic`) asserts the two crashing cases and the
+thirteen MapTiler expectations lifted from mbgl's own `test/util/mapbox.test.cpp` that the patch
+must not change. `docs/upstream-simulator-stencil/` names a missing committed test as the one gap
+in its submission; this one closes that gap by construction, and the probe is the artifact to
+attach to the upstream PR. → `docs/upstream-offline-url-regex/`.
+
+### The API shape, and what was left out
+
+Process-wide, not per-map, for the same reason `mbl_configure` is: a region is rows in the cache
+database, independent of any map. `MapLibreOfflineManager.instance` +
+`MapLibreOfflineRegion` handles, over a feature-detected `MapLibreOfflineStore` capability on
+`MapLibreFlutterPlatform` — one addition to the base contract rather than fourteen, which is what
+CLAUDE.md §3 asks for when a capability is this large. Names are the ones
+`docs/api-parity-binding-spec.md` fixed in advance: mbgl/Android's `OfflineRegion` over Apple's
+`OfflinePack`, `metadata` over `context` (which collides with `BuildContext`), Apple's
+`resume`/`suspend` over Android's untyped `setDownloadState(Int)`, and `setTileCountLimit` as a
+deliberate de-branding of `setOfflineMapboxTileCountLimit`.
+
+Three things the shape refuses to fake:
+
+- **`MapLibreOfflineRegionStatus.progress` returns null**, not a number, while
+  `requiredResourceCountIsPrecise` is false. mbgl grows the required total as it discovers sources,
+  so a fraction computed before then runs backwards; an indeterminate bar is the honest UI. mbgl
+  states outright that the required total in BYTES is unavailable, so there is no byte-accurate
+  progress bar to build at all.
+- **A geometry region written by another SDK is listed as `MapLibreOtherRegionDefinition` with no
+  bounds**, rather than flattened to a bounding box it never had. It can still be deleted.
+- **An id alone cannot act on a region.** mbgl's mutators take an `OfflineRegion` whose constructor
+  is private to `OfflineDatabase`, so a region from a previous run must be listed before it can be
+  resumed, deleted or observed. That is in the public dartdoc rather than worked around.
+
+Deliberately out of scope, each its own row in the binding spec: shape regions, `mergeOfflineRegions`,
+`setDatabasePath`, ambient-cache preload, `setConnected`/`NetworkStatus`, `transformRequest`. The
+ambient-cache calls that DID ship (clear, cap, reset, pack) are here because they are calls on the
+same `DatabaseFileSource` and are what a storage settings screen needs beside its region list.
+
+### Two traps this cost, both worth generalising
+
+- **A green test suite that aborts at exit is a failing test suite.** All 12 offline tests passed
+  and the process then died with `system_error: mutex lock failed: Invalid argument`. A
+  `DatabaseFileSource` owns a thread; a namespace-scope `shared_ptr` releasing the last reference
+  during static destruction joins that thread while the runtime is already tearing down. Every
+  offline global is now an intentionally leaked function-local `new`. The diagnosis was a control
+  run: a test group that touches no offline code exits 0.
+- **An async ABI call that can decline must say so synchronously.** `mbl_offline_get_region_status`
+  returns nothing for an id this process holds no region for, and a `void` version left the Dart
+  Future hanging. The first fix tried was a timeout, which is wrong twice: it cannot tell "slow"
+  from "never", and closing a `NativeCallable` that mbgl might still hold is a use-after-free. Both
+  it and `mbl_offline_set_observer` now return whether they dispatched.
+
+## 2026-10-11 — Dart callbacks are gated by isolate session: a hot restart segfaulted the app
+
+**Symptom.** A consuming app (VEJO, macOS debug) crashed right after every hot restart:
+`EXC_BAD_ACCESS`, pc equal to the faulting address, under `DiagnosticLogObserver::onRecord` ←
+`mbgl::Log::record` ← `RenderOrchestrator::onGlyphsError`. Its style's glyph server 404s some
+ranges, so mbgl logs constantly.
+
+**Root cause.** A hot restart replaces the root isolate group without running any `dispose()`. The
+old isolate's maps live on natively, each still holding its diagnostic callback — the pointer of a
+`NativeCallable.listener` the VM frees with the group. mbgl's log observer is process-wide and
+fans every record out to every map with a diagnostic callback, so the first record from any map
+called into freed memory. The same applied to the camera-finish callback, the process-wide request
+transform, offline observers and every one-shot reply in flight. Two smaller holes on the same
+path: the log fan-out dispatched to a COPY of the map list, so a map destroyed meanwhile was still
+dereferenced; and `MapLibreCoreMap.dispose()` closed its callables before the native map stopped
+calling them.
+
+**Decision.** A native callback gate, with no Dart API (`dart_api_dl`) dependency:
+
+- Each isolate opens a session (`mbl_dart_session_open`) and attaches `mbl_dart_session_close` to
+  a `NativeFinalizer`. `Isolate::Shutdown` runs native finalizers before `LowLevelShutdown`
+  deletes the isolate's FFI callbacks, so the shim hears about it while the pointers are valid.
+- Every `NativeCallable` is registered under its session before its pointer is handed over, and
+  unregistered (waiting out calls in flight) before it is closed. Registering mints a serial;
+  wherever the shim stores a pointer it stores the serial too, and calls only if that exact
+  registration is still live. The VM recycles trampoline addresses, so a stale pointer can never
+  reach a NEW isolate's callable either.
+- Unregistered pointers (plain C, e.g. a test harness) are always called, so native embedders
+  are unaffected. A request the dead transform will never answer is answered unchanged.
+
+**Rejected.** `Dart_PostCObject` to native ports (safe after shutdown by construction) needs
+`dart_api_dl.c` and the SDK's headers in every platform build, and an ABI change on every
+callback-taking call. Clearing callbacks when the next isolate starts leaves a window between the
+old isolate dying and the new one running. An unbounded wait in the session-close finalizer would
+risk hanging shutdown, since a listener call allocates in the VM; it waits at most 100 ms.
+
+**Not fixed, still true:** maps orphaned by a hot restart keep their render threads until the
+process exits (no platform tells plugins about a restart). They are now inert, not dangerous.
+
+## 2026-10-11 — A fling is part of its pan; programmatic moves no longer hide gestures
+
+**Reported** by an app that links two maps (the user moves one, the other follows every camera
+change while `movingBecause.isGesture`): after a flick, the touched map glided on and the other
+stopped dead, so they came apart.
+
+**Root causes, three, all in the Dart layer:**
+
+1. `_DesktopMapGestures._onScaleEnd` ended the gesture's reasons on release, before starting the
+   pan fling. For the whole glide `movingBecause` was empty and `onCameraMoveEnd` had already
+   fired, although the camera was visibly still moving because of the user.
+2. `movingBecause` was ONE slot that every report overwrote. A programmatic move ending
+   mid-gesture (a linked map's `jumpTo`, the `easeTo` a double tap runs) emptied it while the
+   finger was down, and the gesture layer reports a reason only when it is new, so it stayed
+   empty for the rest of the gesture. Nested or overlapping programmatic moves (`resetNorth`
+   wraps an `easeTo`) cleared each other the same way.
+3. A programmatic move did not stop a fling: the glide's per-frame `moveBy` landed on top of
+   the app's `jumpTo`/`easeTo`. gl-js `jumpTo` calls `stop()`, which ends its handlers'
+   inertia; Apple's camera setters call `cancelTransitions`, which ends its deceleration.
+
+**Decision.**
+
+- The fling holds the pan's reasons (`gesturePan`) until the glide stops or is stopped.
+- The controller keeps the gesture's reasons and each programmatic move's reasons (one token
+  per `_reported` call) apart; `movingBecause` is their union. `onCameraMoveStart` fires when a
+  new reason joins; `onCameraMoveEnd` fires once, when nothing moves the camera any more, with
+  every reason since it was last still (a fling cut short by an `easeTo` ends as
+  `{gesturePan, programmatic}`).
+- Every programmatic move (and `stop()`) fires `gestureMotionStops`, which stops a fling. It is
+  fired AFTER the move is registered, so the fling ending does not report a stop in between.
+  A finger still on the map is left alone, as on every SDK.
+- `fitBounds` now goes through `_reported` too (it reported nothing before).
+- `stop()` ends every programmatic move at once and adds `transitionCancelled` to the end's
+  payload. (Before, its `transitionCancelled` argument was silently dropped: an end reported
+  the previous start's reasons.)
+
+**Not changed:** rotate and zoom still have no inertia, so only the pan fling is affected.
+
+## 2026-10-14 — A trackpad fling is part of its pan too
+
+**Reported** by the same app: on a Mac, after a two-finger trackpad swipe the touched map
+glided on and the linked one stopped dead again. The mouse and touch fling (2026-10-11) were
+fine; the tests flicked with a pointer, never with a trackpad.
+
+**Root cause.** The overlay fallback (`_globalPointerRoute`, for pan-zoom gestures whose
+position is stale) ended the gesture's reasons on EVERY `PointerPanZoomEndEvent`, whether it
+had driven that gesture or not. Global routes run after the per-pointer routes, so the scale
+recogniser had already turned the pan into a fling holding `gesturePan` when the route ended
+it: for the whole glide `movingBecause` was empty and `onCameraMoveEnd` had fired. Every map
+on screen has the route, so a pan-zoom end anywhere did the same to a gliding map.
+
+**Decision.** The route ends only a gesture it drove (`_blockedPanZoom`); the local path's
+gesture, fling included, ends where it always did. Test: a trackpad fling holds `gesturePan`
+until the glide stops, with one end.
+
+## 2026-10-14 — Reconfiguring an Apple build no longer rebuilds all of mbgl-core
+
+**Reported** by an app on this branch: a hook rerun (a new consumer, an integration test app)
+rebuilt mbgl-core from scratch, 10–20 minutes, though nothing native had changed. One macOS
+build dir's compile commands carried `-target arm64-apple-macosx13 -fvisibility=default` 67
+times.
+
+**Root cause.** native_toolchain_cmake configures macOS and iOS with leetal's
+`ios.toolchain.cmake`, which prepends its flags to the cached value of the same variable
+(`set(CMAKE_C_FLAGS "<flags> ${CMAKE_C_FLAGS}" CACHE INTERNAL …)`, likewise CXX, OBJC, OBJCXX
+and the `*_LINK_FLAGS`). CMake reads a toolchain twice on a dir's first configure and once on
+each later one, and `RunCMakeBuilder` reconfigures on every hook run, so every run added one
+more copy and changed every object's command line, which ninja and ccache both rebuild on.
+The per-build-type flags (`CMAKE_<LANG>_FLAGS_RELEASE`, plain variables) also differ between a
+first and a later configure (`-DNDEBUG -O3 -DNDEBUG -O3` vs `-DNDEBUG -O3 -O3 -DNDEBUG`), so
+even without the pile-up the second run of a new dir rebuilt everything once.
+
+**Decision.** `src/cmake/toolchain_flags.cmake`, called around `project()`: before it, each
+cached flag goes back to its starting value (the user's own, normally none); after it, every
+flag is rewritten into the shape a fresh configure produces (toolchain prefix twice, then the
+user's flags). OBJC and OBJCXX are enabled in `project()` on Apple so theirs are in place to
+fix too. Only the leetal toolchain is touched; other platforms are unchanged. Not
+`skipGenerateIfCached`: ninja's own regeneration rule would still reconfigure on any CMake
+edit and add a copy, and the hook's defines would stop reaching the cache.
+
+**Proof, configure only.** `tool/check_toolchain_flags.sh` configures a fixture three times
+per Apple platform and requires `ninja -t commands` to match a fresh pre-fix configure (it
+fails on all four with the module stubbed out). The real `src/` configured three times gives
+identical commands for all 503 build steps, byte-identical to an app's macOS arm64 and iOS
+device dirs that had been configured once. So dirs configured once keep their objects; dirs
+that had already piled up copies rebuild once, back to the fresh-configure command lines,
+which ccache may still hold from those dirs' first builds.
+
+## 2026-10-15 — Windows: a second map crashed the app
+
+**Root cause.** Both maps' render threads ran mbgl's `RunLoop` of the default type, which on
+Windows and Linux is libuv's process-wide `uv_default_loop()` (Apple's RunLoop is per thread
+anyway). With two maps, both threads ran the same loop: one map's frames were drawn and read
+back on the other's thread, two threads drove one `VkDevice`, and the app died with
+`VK_ERROR_DEVICE_LOST` or a fault in the Intel driver as soon as the second map opened.
+
+**Decision.** `RunLoop::Type::New` in both render-thread mains. Containment as well, since a
+GPU can still fail on its own: `render-failure-stops-map.patch` catches a frame that throws, so
+it stops only its own map, and teardown's `waitIdle` calls no longer throw on a lost device.
+Two smaller Windows fixes found on the way: Dart waited a fixed second for the zero-copy
+decision on every map (`mbl_map_zero_copy_state` now reports it), and the first map blinked
+and stretched while the second opened (the widget now shows a snapshot of the map, cover-fitted,
+until a frame at the new size arrives, `MapLibreCoreMap.frameSize`).
+
+## 2026-10-15 — Windows: ask the driver whether a frame can be shared, instead of testing it
+
+**Was.** The presenter proved sharing with a write and a read-back: Vulkan cleared a probe
+texture, D3D11 read it back. Needed because Intel UHD 630 (driver 31.0.101.2145) accepts the
+KMT import and then never shares the memory, so every frame read back as zeros, a white map.
+The validation layer flagged the probe itself: `VUID-VkImageCreateInfo-pNext-00990` and
+`VUID-VkImportMemoryWin32HandleInfoKHR-handleType-09861`, i.e. we created an image the driver
+had said it cannot back.
+
+**Decision.** Ask first, as the spec requires: `vkGetPhysicalDeviceImageFormatProperties2` with
+`VkPhysicalDeviceExternalImageFormatInfo` (D3D11 KMT) for the slot image (BGRA8, OPTIMAL,
+TRANSFER_DST). The UHD 630 answers `VK_ERROR_FORMAT_NOT_SUPPORTED`, so it goes to the CPU path
+without touching the import. The query runs before the D3D11 device is created (12 ms to
+0.1 ms per map there). It needs `VK_KHR_external_memory_capabilities` at the 1.0 instance,
+now enabled by the external-memory patch; without it the device extension
+`VK_KHR_external_memory` was already invalid (`VUID-vkCreateDevice-ppEnabledExtensionNames-01387`).
+The validation layer is clean on that GPU, and the maps draw.
+
+## 2026-10-15 — Windows: one VkInstance per process, and `prewarm`
+
+**Measured** (vejo two-map page, Intel UHD 630 + GTX 1070 Max-Q): a map took 0.45–0.9 s in
+Vulkan setup before its first frame. `VkDevice` creation was ~10 ms, glslang ~160 ms once per
+process, and all pipelines together ~1 ms, so a `VkPipelineCache` would have saved nothing.
+The cost was `vkCreateInstance`, ~440 ms per map: it initialises every installed driver, and
+with the NVIDIA one hidden from the loader it fell to ~5 ms, though the maps render on the
+Intel GPU.
+
+**Decision.** `shared-vk-instance.patch`: one reference-counted `VkInstance` per process,
+created by the first backend and destroyed with the last. Each map keeps its own `VkDevice`:
+sharing the device would mean locking its queue across render threads and a lost device
+stopping every map, for ~10 ms. A second map is ready in 190–310 ms instead of ~700 ms. The
+first map still pays, so `MapLibreSettings.prewarm()` / `clearPrewarmedResources()` (named
+after gl-js, which warms its web workers the same way) let the app take that cost earlier:
+a 1x1 headless backend on a background thread holding the instance. Released, the instance
+again lives only as long as its maps, so a laptop's discrete GPU is not kept awake by a map
+nobody has open. One observation: a map created on the app's very first frame still spent
+~420 ms in `vkCreateDevice` after a prewarm, likely the Intel driver busy with Flutter's own
+start; maps opened later saw ~10 ms.
+
+## 2026-10-24 — Globe: follow upstream #4533, do not port gl-js ourselves
+
+**Question.** mbgl-core has no globe: no globe or vertical-perspective projection, and
+`style/parser.cpp` never reads the style's `projection`, so a globe style renders as Mercator on
+every native tier. gl-js has had one since 5.0 (Jan 2025), readable in the new
+`packages/maplibre_flutter_web_gljs/third_party/maplibre-gl-js` submodule (pinned v5.24.0,
+`src/geo/projection/`). Should we port it into the core?
+
+**Decision.** No. [maplibre-native#4533](https://github.com/maplibre/maplibre-native/pull/4533)
+("render the map as a globe when the style sets projection", closes #3161) is exactly that port:
+gl-js's math as the spec, gl-js's render tests as the oracle, Metal/Vulkan/OpenGL/WebGPU, behind
+a `MLN_WITH_GLOBE` CMake flag. As of today it is +45k/−1.4k lines over 673 files and 100
+commits, CI green, mergeable, but **no approving review** (`REVIEW_REQUIRED`) and no milestone.
+Porting ourselves would duplicate months of work and leave us carrying a 45k-line engine fork as
+a patch — exactly what `patches/` is not for.
+
+**What we owe when it lands** (none of it is in the PR, because it is our side of the C ABI):
+re-apply our patches on the newer base (`metal-simulator-stencil-attachment` and
+`shared-vk-instance` touch what it touches); make the shim projector and the y-flip
+(CLAUDE.md §11) projection-aware; hide markers behind the horizon via its
+`isLocationOccluded`, exposed as an `is`-detected capability; and re-check the Dart gestures,
+since its drag/fling work lives in the iOS/Android SDKs we do not use. Web WASM gets it with the
+same core bump.
+
+**Follow it.** Watch #4533; a trial build pinned to one commit (e.g. `ff96700`, the 2026-10-23
+tested head — the branch moves daily) is worth doing before it merges, to list what breaks.
+Sky has its own PR, #4534.
+
 _Append new decisions here with date and rationale._

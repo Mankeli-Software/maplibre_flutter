@@ -1,11 +1,17 @@
 import 'dart:async';
-import 'dart:io' show Directory, File;
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart' show rootBundle;
 import 'package:maplibre_flutter/maplibre_flutter.dart';
+
+// Conditional: the engine reads a real filesystem path, which web does not
+// have. Without this split the unconditional `dart:io` import made the whole
+// example unbuildable for web — so the one app that demonstrates the plugin
+// could not demonstrate the default web renderer at all.
+import 'model_asset_io.dart'
+    if (dart.library.js_interop) 'model_asset_web.dart';
 import 'package:pointer_interceptor/pointer_interceptor.dart';
 
 void main() {
@@ -28,6 +34,50 @@ class ExampleApp extends StatelessWidget {
 
 /// Two keyless styles to toggle between (no API key required).
 const _demotiles = 'https://demotiles.maplibre.org/style.json';
+
+/// A whole style document, written here rather than fetched — the third way to
+/// say "this is the map". No glyphs and no label layers, so it needs no font
+/// endpoint.
+const _inlineStyle = '''
+{
+  "version": 8,
+  "sources": {
+    "maplibre": {
+      "type": "vector",
+      "url": "https://demotiles.maplibre.org/tiles/tiles.json"
+    }
+  },
+  "layers": [
+    {"id": "bg", "type": "background",
+     "paint": {"background-color": "#f6f1e7"}},
+    {"id": "land", "type": "fill", "source": "maplibre",
+     "source-layer": "countries",
+     "paint": {"fill-color": "#c9b79c", "fill-outline-color": "#8a7a5f"}}
+  ]
+}
+''';
+
+/// A style shipped in the app bundle, listed under `assets:` in pubspec.yaml.
+/// `asset://` is ours, not MapLibre's: the engine cannot read a Flutter asset,
+/// so [MapLibreMapController] reads it and hands the engine the document.
+const _assetStyle = 'asset://assets/styles/nordic_night.json';
+
+/// The three forms, in the order the scenario cycles them.
+const _styleForms = <(String, String, String)>[
+  ('URL', _demotiles, 'style.json fetched over HTTP — the usual case'),
+  (
+    'Inline document',
+    _inlineStyle,
+    'the JSON itself, passed straight in — the engine sees a leading { and '
+        'calls Style::loadJSON rather than loadURL',
+  ),
+  (
+    'Bundled asset',
+    _assetStyle,
+    'asset://assets/styles/nordic_night.json, read from the app bundle by the '
+        'controller before the engine ever sees it',
+  ),
+];
 const _liberty = 'https://tiles.openfreemap.org/styles/liberty';
 
 /// A font BOTH styles actually serve.
@@ -100,6 +150,54 @@ enum Scenario {
         'each city, and a dashed LineLayer route. Data-driven styling with no '
         'JSON in sight.',
   ),
+  geojsonFeatures(
+    'Typed GeoJSON + queries',
+    'A FeatureCollection built from GeoJsonPolygon / GeoJsonLineString / '
+        'GeoJsonPoint — no JSON strings — each carrying an id and properties. '
+        'TAP ANYWHERE: queryRenderedFeatures reports what the engine drew '
+        'there, with full geometry and the feature id. Tap the shaded region '
+        'or the route to see a polygon and a line come back; both used to be '
+        'dropped silently, so a fill or line layer answered every query with '
+        'nothing.',
+  ),
+  cameraVerbs(
+    'Camera verbs',
+    'The gl-js camera API running in the ENGINE, not in Dart: jumpTo with a '
+        'PARTIAL camera (zoom only — centre, bearing and pitch survive), easeTo '
+        'along a straight line, flyTo along mbgl\'s own van Wijk arc, rotateTo, '
+        'resetNorth, and zoomIn/zoomOut anchored on a CORNER so you can see the '
+        'anchor is honoured. Each step is awaited: the Future completes when the '
+        'engine says the transition ended, and a superseded one completes too '
+        'rather than hanging. Then fitBounds frames the dataset.',
+  ),
+  cameraConstraints(
+    'Camera constraints',
+    'gl-js setMaxBounds semantics: the whole VIEWPORT is kept inside the '
+        'Nordics, and zoom is clamped to 3..12. Try to pan away or zoom out — '
+        'the engine refuses. mbgl\'s own BoundOptions constrains the camera '
+        'CENTRE under that same word, so the controller sets the constrain mode '
+        'to match gl-js rather than shipping Android semantics under a gl-js '
+        'name.',
+  ),
+  diagnostics(
+    'Engine diagnostics',
+    'Everything mbgl fails at asynchronously used to be a blank map and total '
+        'silence. This provokes three DIFFERENT failures — removing a layer '
+        'that is not there, removing a source a layer still uses, and a font no '
+        'style serves — and shows each arriving on controller.onError. The font '
+        'one is the important one: mbgl reports a glyph 404 ONLY through its '
+        'log, never through the observer.',
+  ),
+  capabilities(
+    'Capabilities + value types',
+    'What this renderer can actually do, read live from '
+        'controller.capabilities — the tiers genuinely differ, and this is the '
+        'supported way to ask rather than calling something and watching it '
+        'no-op. Also shows LatLngBounds over the engine dataset, a partial '
+        'CameraOptions, and LatLng.sanitized/wrapped against values mbgl::LatLng '
+        'would throw on (a throw across the FFI boundary being undefined '
+        'behaviour rather than a catchable error).',
+  ),
   hybrid(
     'Hybrid: animated + 50k',
     'All 50k live in the engine, clustered there. queryRenderedFeatures asks '
@@ -107,6 +205,27 @@ enum Scenario {
         'animated Flutter widget — pulsing bubbles carrying the engine\'s own '
         'point_count, individual pins once zoomed in. Live widget count stays '
         'small however big the dataset is.',
+  ),
+  retainRuntimeStyle(
+    'Style swap: keep my layers',
+    'A style load REPLACES the document, so every source and layer you added '
+        'goes with it — that is mbgl, and gl-js, Apple and Android all tell you '
+        'to re-add from the style-loaded event. Set '
+        'MapLibreMap.retainRuntimeStyle and the widget does it for you: it '
+        'snapshots each layer AS IT STANDS (the red recolour below is applied '
+        'after the add, and survives) and re-adds it once the new style is in. '
+        'Hit the Demotiles/Liberty toggle with the switch off, then on, and '
+        'compare. Engine ICONS and 3D models survive either way — they have no '
+        'form in a style document, so only the engine can put them back.',
+  ),
+  styleForms(
+    'Style: URL, document, asset',
+    'The same widget property, `MapLibreMap.style`, given a style three ways: '
+        'a URL, the style DOCUMENT itself as inline JSON, and a JSON file '
+        'shipped in the app bundle as `asset://…`. The engine sniffs a leading '
+        '`{` and calls loadJSON instead of loadURL; the asset form is resolved '
+        'in Dart, because mbgl has no idea what a Flutter asset is. A bundled '
+        'document is how you ship a map that renders with no style server.',
   ),
   models3d(
     '3D model',
@@ -180,10 +299,25 @@ class MapDemoPage extends StatefulWidget {
 class _MapDemoPageState extends State<MapDemoPage> {
   final MapLibreMapController _controller = MapLibreMapController();
   bool _ready = false;
+
+  /// Whether a style has finished loading at least once. Separate from [_ready]
+  /// so the UI can say WHICH half of readiness is outstanding — an eternal
+  /// spinner that cannot say why is indistinguishable from a hang.
+  bool _styleSeen = false;
+
+  /// Ticks while waiting, so the loading label can report how long it has been.
+  Timer? _readyWatchdog;
+  int _waitingSeconds = 0;
   String _style = _demotiles;
   int _placeIndex = 0;
 
   Scenario _scenario = Scenario.interaction;
+
+  /// How to undo whatever the current scenario added, in reverse order.
+  ///
+  /// Each setup path appends its own cleanup, so teardown removes exactly what
+  /// exists — see the note in [_applyScenario].
+  final List<void Function()> _teardown = <void Function()>[];
 
   // Interaction scenario state.
   LatLng _draggable = const LatLng(48.8566, 2.3522);
@@ -201,7 +335,28 @@ class _MapDemoPageState extends State<MapDemoPage> {
   int _engineCountIndex = 1;
 
   // Hybrid state: what the engine reports drawing, promoted to real widgets.
-  List<MapLibreQueriedFeature> _liveFeatures = const [];
+  List<QueriedFeature> _liveFeatures = const [];
+
+  // Typed-GeoJSON scenario: whatever the last tap found under the finger.
+  List<QueriedFeature> _tapped = const [];
+  LatLng? _tappedAt;
+
+  // Live engine diagnostics. Kept short — this is a demo, not a log viewer.
+  final List<String> _diagnostics = <String>[];
+  bool _showDiagnostics = false;
+  bool _showCapabilities = false;
+
+  /// Why the camera is moving right now; empty when it is still.
+  Set<MapCameraChangeReason> _moveReasons = const {};
+  int _styleLoadCount = 0;
+
+  /// Which of [_styleForms] the styleForms scenario is showing.
+  int _styleFormIndex = 0;
+
+  /// Drives MapLibreMap.retainRuntimeStyle for the retainRuntimeStyle scenario.
+  bool _retainRuntimeStyle = false;
+  final List<StreamSubscription<Object?>> _eventSubscriptions =
+      <StreamSubscription<Object?>>[];
 
   /// The dataset every engine scenario draws. Deterministic, so runs compare.
   static List<LatLng> _dataset(int count) {
@@ -330,15 +485,71 @@ class _MapDemoPageState extends State<MapDemoPage> {
   @override
   void initState() {
     super.initState();
+    // Subscribe BEFORE the map is built. The engine's most useful report is a
+    // first style load that fails, and that happens during creation — the
+    // controller's streams are live from construction precisely so this works.
+    _eventSubscriptions.addAll([
+      // WHY the camera is moving. Nothing in the engine can answer this —
+      // mbgl reports only {Immediate, Animated} — so the reason is synthesised
+      // by the Dart gesture layer, which is the one place that can tell a pan
+      // from a pinch from a twist from a shove.
+      _controller.onCameraMoveStart.listen((reasons) {
+        if (mounted) setState(() => _moveReasons = reasons);
+      }),
+      _controller.onCameraMoveEnd.listen((_) {
+        if (mounted) setState(() => _moveReasons = const {});
+      }),
+      _controller.onStyleLoaded.listen((_) {
+        if (mounted && !_styleSeen) setState(() => _styleSeen = true);
+      }),
+      _controller.onError.listen((error) => _logDiagnostic('$error')),
+      _controller.onStyleImageMissing.listen(
+        (id) => _logDiagnostic('style image missing: $id'),
+      ),
+    ]);
     _controller.onReady.then((_) async {
       if (!mounted) return;
-      setState(() => _ready = true);
+      _readyWatchdog?.cancel();
+      setState(() {
+        _ready = true;
+        _waitingSeconds = 0;
+      });
       await _applyScenario();
+    });
+    // Report how long readiness is taking, and to say what is missing. A map
+    // whose style 404s never becomes ready — correctly, since gl-js never fires
+    // `load` either — and without this the app would just sit there.
+    _readyWatchdog = Timer.periodic(const Duration(seconds: 1), (timer) {
+      if (!mounted || _ready) {
+        timer.cancel();
+        return;
+      }
+      setState(() => _waitingSeconds++);
+      if (_waitingSeconds == 8) {
+        _logDiagnostic(
+          'still waiting: attached=${_controller.isAttached} '
+          'style=$_styleSeen — check the network, or watch for an error above',
+        );
+      }
+    });
+  }
+
+  /// Appends one engine report to the on-screen list.
+  void _logDiagnostic(String line) {
+    if (!mounted) return;
+    setState(() {
+      _diagnostics.insert(0, line);
+      if (_diagnostics.length > 12) _diagnostics.removeLast();
+      _showDiagnostics = true;
     });
   }
 
   @override
   void dispose() {
+    _readyWatchdog?.cancel();
+    for (final subscription in _eventSubscriptions) {
+      subscription.cancel();
+    }
     _controller.onCameraChanged?.removeListener(_onCameraChangedForHybrid);
     _trailingQuery?.cancel();
     _driveTicker
@@ -363,27 +574,31 @@ class _MapDemoPageState extends State<MapDemoPage> {
   /// Also re-run after a style swap: loading a style REPLACES the whole
   /// document, so every source and layer we added goes with it.
   Future<void> _applyScenario() async {
-    if (!_ready) return;
-    final layers = _controller.layers;
+    // Needs a bound map, not a fully READY one: engine calls before the style
+    // lands are dropped by mbgl, but onStyleLoaded re-runs this the moment the
+    // document is in, so an early switch costs nothing and an early return
+    // would leave the scenario unapplied.
+    if (!_controller.isAttached) return;
+    final layers = _controller.style;
 
-    // Clear everything any scenario might have added.
+    // Clear everything the PREVIOUS scenario added — exactly that, and nothing
+    // else.
+    //
+    // This used to be a blanket list of every id any scenario might have used,
+    // fired unconditionally. That was invisible until `controller.onError`
+    // existed: now each removal of something that was never added reports a
+    // MapCommandError, and a scenario switch produced seven of them. Removing
+    // optimistically is a habit an error channel immediately makes untenable,
+    // which is a fair advertisement for having one.
     _controller.onCameraChanged?.removeListener(_onCameraChangedForHybrid);
     _trailingQuery?.cancel();
     _stopDriving();
     _stopStress();
     _removeModel();
-    // Every layer first, THEN the source: mbgl refuses to remove a source while
-    // any layer still references it ("Source 'bulk' is in use, cannot remove").
-    layers
-      ..removeLayer('bulk-icons')
-      ..removePoints('bulk')
-      ..removeSource('bulk')
-      // The typed-API scenario's own ids.
-      ..removeLayer('typed-labels')
-      ..removeLayer('typed-circles')
-      ..removeLayer('typed-route')
-      ..removeSource('typed')
-      ..removeSource('typed-route');
+    for (final undo in _teardown.reversed) {
+      undo();
+    }
+    _teardown.clear();
     setState(() {
       _liveFeatures = const [];
       _widgetPoints = const [];
@@ -395,7 +610,7 @@ class _MapDemoPageState extends State<MapDemoPage> {
     // number hangs in the air for a few frames after the circle has gone.
     //
     // Deliberately NOT worked around here. Every lever is style-wide — see
-    // MapLibreLayersController.setTransitionOptions — so buying this back means
+    // MapLibreStyleController.setTransitionOptions — so buying this back means
     // overriding the style's own transition behaviour and changing how the
     // BASEMAP's labels fade, which is a worse trade than the artifact. The knob
     // is there for apps that decide otherwise. maplibre-gl-js behaves the same.
@@ -411,23 +626,93 @@ class _MapDemoPageState extends State<MapDemoPage> {
         );
 
       case Scenario.enginePoints:
-        layers.addPoints(
+        layers.addCircleLayersFromPoints(
           'bulk',
           _dataset(_engineCounts[_engineCountIndex]),
           radius: 3,
         );
+        _teardown.add(() => layers.removeCircleLayersFromPoints('bulk'));
 
       case Scenario.engineClusters:
-        layers.addPoints(
+        layers.addCircleLayersFromPoints(
           'bulk',
           _dataset(_engineCounts[_engineCountIndex]),
           cluster: true,
           radius: 4,
           clusterTextFont: _safeFont,
         );
+        _teardown.add(() => layers.removeCircleLayersFromPoints('bulk'));
 
       case Scenario.typedStyle:
         _applyTypedStyle();
+
+      case Scenario.geojsonFeatures:
+        _applyGeoJsonFeatures();
+
+      case Scenario.cameraVerbs:
+        // Runs on entry so the scenario demonstrates itself; the Replay button
+        // in the control bar runs it again.
+        await _runCameraTour();
+
+      case Scenario.cameraConstraints:
+        await _applyConstraints(on: true);
+        _teardown.add(() => unawaited(_applyConstraints(on: false)));
+
+      case Scenario.diagnostics:
+        setState(() => _showDiagnostics = true);
+        _breakSomething();
+
+      case Scenario.capabilities:
+        setState(() => _showCapabilities = true);
+        _teardown.add(() => setState(() => _showCapabilities = false));
+
+      case Scenario.retainRuntimeStyle:
+        // A source and a layer added the ordinary way, then a property changed
+        // AFTER the add — that recolour is what proves the snapshot is the live
+        // state rather than a replay of the original addLayer call.
+        layers
+          ..addSource(
+            'retain-src',
+            GeoJsonSource(
+              data: GeoJsonData.featureCollection(
+                const GeoJsonFeatureCollection([
+                  GeoJsonFeature(geometry: GeoJsonPoint(_turku)),
+                  GeoJsonFeature(geometry: GeoJsonPoint(_stockholm)),
+                  GeoJsonFeature(geometry: GeoJsonPoint(_london)),
+                ]),
+              ),
+            ),
+          )
+          ..addLayer(
+            const CircleLayer(
+              id: 'retain-dots',
+              source: 'retain-src',
+              circleRadius: StyleValue(9),
+              circleColor: StyleValue(Color(0xFF2196F3)),
+            ),
+          )
+          // AFTER the add, on purpose: a replay of the original addLayer call
+          // would lose this, so red-not-blue after a style swap is the proof
+          // that the snapshot is the layer's LIVE state.
+          ..setPaintProperty(
+            'retain-dots',
+            'circle-color',
+            const Color(0xFFE53935),
+          );
+        _teardown.add(() {
+          layers
+            ..removeLayer('retain-dots')
+            ..removeSource('retain-src');
+        });
+
+      case Scenario.styleForms:
+        // The scenario OWNS the style while it is on screen, so entering it
+        // pushes the current form and leaving it restores the default. Setting
+        // it to the value it already holds is a no-op: MapLibreMap only pushes
+        // a style when the property actually changed, so the reload this very
+        // callback came from does not start another one.
+        setState(() => _style = _styleForms[_styleFormIndex].$2);
+        _teardown.add(() => setState(() => _style = _demotiles));
 
       case Scenario.models3d:
         await _placeModel();
@@ -443,7 +728,8 @@ class _MapDemoPageState extends State<MapDemoPage> {
         await _applyEngineIconsFlat();
 
       case Scenario.hybrid:
-        layers.addPoints(
+        _teardown.add(() => layers.removeCircleLayersFromPoints('bulk'));
+        layers.addCircleLayersFromPoints(
           'bulk',
           _dataset(_engineCounts[_engineCountIndex]),
           cluster: true,
@@ -458,6 +744,211 @@ class _MapDemoPageState extends State<MapDemoPage> {
     }
   }
 
+  /// Typed GeoJSON on the way in, typed features on the way out.
+  ///
+  /// Everything the engine draws here is built from the value types in
+  /// `package:maplibre_flutter/geojson.dart` — a [GeoJsonPolygon], a
+  /// [GeoJsonLineString] and three [GeoJsonPoint]s, each wrapped in a
+  /// [GeoJsonFeature] with an `id` and `properties`, collected into a
+  /// [GeoJsonFeatureCollection] and handed over as
+  /// `GeoJsonData.featureCollection(...)`. No JSON string is written anywhere,
+  /// and the `[lng, lat]` flip happens once, inside the types.
+  void _applyGeoJsonFeatures() {
+    final layers = _controller.style;
+    _teardown.add(() {
+      layers
+        ..removeCircleLayersFromPoints('gj-sensors')
+        ..removeLayer('gj-buoys-dots')
+        ..removeSource('gj-buoys')
+        ..removeLayer('gj-cities-labels')
+        ..removeLayer('gj-cities-dots')
+        ..removeLayer('gj-route-line')
+        ..removeLayer('gj-region-fill')
+        ..removeSource('gj-cities')
+        ..removeSource('gj-route')
+        ..removeSource('gj-region');
+      setState(() {
+        _tapped = const [];
+        _tappedAt = null;
+      });
+    });
+
+    // An asymmetric region: it must be obvious which corner is which, so a
+    // mirrored axis would be visible rather than hiding behind symmetry.
+    const region = GeoJsonFeature(
+      id: 'gulf-of-bothnia',
+      geometry: GeoJsonPolygon([
+        [
+          LatLng(60.0, 18.0),
+          LatLng(60.0, 25.0),
+          LatLng(66.0, 25.0),
+          LatLng(66.0, 18.0),
+          LatLng(60.0, 18.0),
+        ],
+      ]),
+      properties: {'name': 'Gulf of Bothnia', 'kind': 'region'},
+    );
+
+    const route = GeoJsonFeature(
+      id: 'route-e18',
+      geometry: GeoJsonLineString([_stockholm, _turku, LatLng(62.24, 25.75)]),
+      properties: {'name': 'Stockholm to Jyvaskyla', 'kind': 'route'},
+    );
+
+    final cities = <GeoJsonFeature>[
+      const GeoJsonFeature(
+        id: 'city-turku',
+        geometry: GeoJsonPoint(_turku),
+        properties: {'name': 'Turku', 'kind': 'city', 'population': 200000},
+      ),
+      const GeoJsonFeature(
+        id: 'city-stockholm',
+        geometry: GeoJsonPoint(_stockholm),
+        properties: {'name': 'Stockholm', 'kind': 'city', 'population': 980000},
+      ),
+      const GeoJsonFeature(
+        id: 'city-jyvaskyla',
+        geometry: GeoJsonPoint(LatLng(62.24, 25.75)),
+        properties: {'name': 'Jyvaskyla', 'kind': 'city', 'population': 145000},
+      ),
+    ];
+
+    // One source per geometry family, because a fill, a line and a circle layer
+    // want different data — but all three from the same typed constructors.
+    layers
+      ..addSource('gj-region', GeoJsonSource(data: GeoJsonData.feature(region)))
+      ..addSource('gj-route', GeoJsonSource(data: GeoJsonData.feature(route)))
+      ..addSource(
+        'gj-cities',
+        GeoJsonSource(
+          data: GeoJsonData.featureCollection(GeoJsonFeatureCollection(cities)),
+        ),
+      )
+      ..addLayer(
+        const FillLayer(
+          id: 'gj-region-fill',
+          source: 'gj-region',
+          fillColor: StyleValue(Color(0xFF7E57C2)),
+          fillOpacity: StyleValue(0.25),
+          fillOutlineColor: StyleValue(Color(0xFF4527A0)),
+        ),
+      )
+      ..addLayer(
+        const LineLayer(
+          id: 'gj-route-line',
+          source: 'gj-route',
+          lineColor: StyleValue(Color(0xFFEF6C00)),
+          lineWidth: StyleValue(4),
+          lineCap: StyleValue(LineCap.round),
+          lineJoin: StyleValue(LineJoin.round),
+        ),
+      )
+      // Radius driven by a property that came in through the typed feature —
+      // data-driven styling with the data authored in Dart.
+      ..addLayer(
+        CircleLayer(
+          id: 'gj-cities-dots',
+          source: 'gj-cities',
+          // Radius from a property that came in through the typed feature —
+          // data-driven styling with the data authored in Dart, not JSON.
+          circleRadius: Expr.interpolate(
+            Expr.raw(['linear']),
+            Expr.get('population'),
+            145000,
+            7,
+            980000,
+            18,
+          ),
+          circleColor: const StyleValue(Color(0xFF00897B)),
+          circleStrokeWidth: const StyleValue(2),
+          circleStrokeColor: const StyleValue(Color(0xFFFFFFFF)),
+        ),
+      );
+    // A MULTI geometry, to show the sealed hierarchy is complete and that
+    // multi-part features round-trip as well as simple ones.
+    layers
+      ..addSource(
+        'gj-buoys',
+        GeoJsonSource(
+          data: GeoJsonData.feature(
+            const GeoJsonFeature(
+              id: 'buoys',
+              geometry: GeoJsonMultiPoint([
+                LatLng(61.0, 20.0),
+                LatLng(62.5, 21.0),
+                LatLng(64.0, 22.5),
+              ]),
+              properties: {'name': 'Channel buoys', 'kind': 'buoy'},
+            ),
+          ),
+        ),
+      )
+      ..addLayer(
+        const CircleLayer(
+          id: 'gj-buoys-dots',
+          source: 'gj-buoys',
+          circleRadius: StyleValue(5),
+          circleColor: StyleValue(Color(0xFFFDD835)),
+          circleStrokeWidth: StyleValue(1),
+          circleStrokeColor: StyleValue(Color(0xFF616161)),
+        ),
+      );
+
+    // And the OTHER way of getting per-point properties in: addPoints now takes
+    // them, so a recipe-built layer can carry data-driven attributes too. Query
+    // one of these and its properties come back with it.
+    layers.addCircleLayersFromPoints(
+      'gj-sensors',
+      const [LatLng(63.0, 19.5), LatLng(65.0, 24.0)],
+      properties: const [
+        {'name': 'Sensor A', 'kind': 'sensor', 'reading': 4.2},
+        {'name': 'Sensor B', 'kind': 'sensor', 'reading': 7.9},
+      ],
+      radius: 6,
+      color: const Color(0xFFD81B60),
+    );
+
+    layers.addLayer(
+      SymbolLayer(
+        id: 'gj-cities-labels',
+        source: 'gj-cities',
+        textField: Expr.get('name'),
+        textFont: const StyleValue(_safeFont),
+        textSize: const StyleValue(12),
+        textAnchor: const StyleValue(TextAnchor.top),
+        textOffset: const StyleValue([0, 1.2]),
+        textColor: const StyleValue(Color(0xFF004D40)),
+        textHaloColor: const StyleValue(Color(0xFFFFFFFF)),
+        textHaloWidth: const StyleValue(1.5),
+      ),
+    );
+  }
+
+  /// What the engine actually drew under a tap.
+  ///
+  /// The whole point of this handler is what comes BACK: a
+  /// [QueriedFeature] per hit, carrying the full [GeoJsonFeature.geometry] and
+  /// the feature [GeoJsonFeature.id]. Tapping the shaded region returns a
+  /// polygon and tapping the route returns a line — both of which a query used
+  /// to answer with nothing at all, because the decoder kept only points.
+  /// The tap carries the SCREEN point as well as the geographic one, which is
+  /// what makes this two lines. It used to need a [Listener] wrapped around the
+  /// map recording every pointer-down by hand, because `onTap` reported only
+  /// the unprojected [LatLng] and there was no public `project`.
+  void _queryAtTap(MapTapEvent tap) {
+    if (!_controller.capabilities.styleLayers) return;
+    // queryRenderedFeaturesAt pads the point into a box: a four-pixel line is
+    // hard to hit dead-on with a finger.
+    final found = _controller.style.queryRenderedFeaturesAt(
+      tap.screenPoint,
+      tolerance: 12,
+    );
+    setState(() {
+      _tappedAt = tap.point;
+      _tapped = found;
+    });
+  }
+
   /// The typed style API, used the way an app would use it.
   ///
   /// Nothing here is a JSON string and nothing goes through `addPoints`: the
@@ -467,7 +958,17 @@ class _MapDemoPageState extends State<MapDemoPage> {
   /// [_applyEngineIconsFlat] before this existed — the same document was a
   /// nested pile of maps.
   void _applyTypedStyle() {
-    final layers = _controller.layers;
+    final layers = _controller.style;
+    // Layers before sources: mbgl refuses to remove a source a layer still
+    // references, and now says so out loud.
+    _teardown.add(() {
+      layers
+        ..removeLayer('typed-labels')
+        ..removeLayer('typed-circles')
+        ..removeLayer('typed-route')
+        ..removeSource('typed')
+        ..removeSource('typed-route');
+    });
 
     // Per-point properties are what make data-driven styling possible: the
     // expressions below read `kind` and `pop` off each feature.
@@ -588,7 +1089,7 @@ class _MapDemoPageState extends State<MapDemoPage> {
   ///
   /// Returns false if the widget went away mid-rasterize (it is async).
   Future<bool> _registerWidgetIcon() async {
-    await _controller.layers.addWidgetIcon(
+    await _controller.style.addWidgetIcon(
       'bulk-pin',
       const _IconFrame(child: _FancyMarker()),
       // A generous CAP, not a demand: the widget lays out loose and the icon
@@ -608,7 +1109,12 @@ class _MapDemoPageState extends State<MapDemoPage> {
   /// exists next to it.
   Future<void> _applyEngineIconsFlat() async {
     if (!await _registerWidgetIcon()) return;
-    final layers = _controller.layers;
+    final layers = _controller.style;
+    _teardown.add(() {
+      layers
+        ..removeLayer('bulk-icons')
+        ..removeSource('bulk');
+    });
     layers
       ..addSource(
         'bulk',
@@ -636,8 +1142,13 @@ class _MapDemoPageState extends State<MapDemoPage> {
   /// at. Cluster bubbles carry the counts; leaves appear as you zoom in.
   Future<void> _applyEngineIcons() async {
     if (!await _registerWidgetIcon()) return;
-    final layers = _controller.layers;
-    layers.addPoints(
+    final layers = _controller.style;
+    _teardown.add(() {
+      layers
+        ..removeLayer('bulk-icons')
+        ..removeCircleLayersFromPoints('bulk');
+    });
+    layers.addCircleLayersFromPoints(
       'bulk',
       _dataset(_engineCounts[_engineCountIndex]),
       cluster: true,
@@ -687,7 +1198,7 @@ class _MapDemoPageState extends State<MapDemoPage> {
   void _refreshLiveWidgets() {
     if (!mounted || _scenario != Scenario.hybrid) return;
     final size = MediaQuery.sizeOf(context);
-    final found = _controller.layers.queryRenderedFeatures(
+    final found = _controller.queryRenderedFeatures(
       Offset.zero & size,
       // Only our own layers — otherwise every basemap road comes back too.
       layerIds: const ['bulk-clusters', 'bulk-points'],
@@ -706,39 +1217,50 @@ class _MapDemoPageState extends State<MapDemoPage> {
   /// Flutter's asset bundle, so the asset is copied to a temp file once and that
   /// path is handed over. Under the sandbox this lands inside the app container,
   /// which is readable without any entitlement.
-  Future<String> _resolveModelPath() async {
+  /// Null on web, which has no filesystem — the caller reports that rather
+  /// than trying a path the engine could never open.
+  Future<String?> _resolveModelPath() async {
     if (_modelPath.isNotEmpty) return _modelPath;
     final cached = _resolvedAssets[_demoAsset];
-    if (cached != null && File(cached).existsSync()) return cached;
+    if (cached != null && modelFileExists(cached)) return cached;
 
     final bytes = await rootBundle.load(_demoAsset);
-    final file = File(
-      '${Directory.systemTemp.path}/${_demoAsset.split('/').last}',
-    );
-    await file.writeAsBytes(bytes.buffer.asUint8List(), flush: true);
-    _resolvedAssets[_demoAsset] = file.path;
-    return file.path;
+    final path = await writeModelToTemp(_demoAsset, bytes.buffer.asUint8List());
+    if (path == null) return null;
+    _resolvedAssets[_demoAsset] = path;
+    return path;
   }
 
   /// Places the demo model and frames it: a car-sized object needs street-level
   /// zoom and some pitch before it reads as 3D at all.
   Future<void> _placeModel() async {
     if (_modelAdded) return;
-    final String assetPath;
+    final String? assetPath;
     try {
       assetPath = await _resolveModelPath();
     } catch (e) {
       setState(() => _modelError = 'could not read model: $e');
       return;
     }
+    if (assetPath == null) {
+      setState(
+        () => _modelError =
+            '3D models need a filesystem path the engine can open, which the '
+            'web tier does not have (see docs/decision-log.md)',
+      );
+      return;
+    }
 
     // Use wherever the user is already looking if it is close enough to see a
     // car-sized object; otherwise go to a known street-level site.
-    final current = await _controller.camera.getPosition();
+    final current = await _controller.camera.getCamera();
     final zoomedIn = current.zoom >= 15;
     final site = zoomedIn ? current.center : _modelSite;
-    await _controller.camera.move(
-      MapCamera(
+    // easeTo, not the old move(duration:) — that one FLEW, arcing out and back
+    // in, which for an 800 ms hop to a street-level site read as a glitch. An
+    // eased straight line had no API at all before this.
+    await _controller.camera.easeTo(
+      CameraOptions(
         center: site,
         zoom: zoomedIn && current.zoom >= 19 ? current.zoom : 20,
         bearing: current.bearing,
@@ -788,10 +1310,10 @@ class _MapDemoPageState extends State<MapDemoPage> {
     final centre = _modelAnchor;
     // Frame the whole loop, else most of it happens off-screen and the car just
     // crosses the view while yawing.
-    final camera = await _controller.camera.getPosition();
+    final camera = await _controller.camera.getCamera();
     if (camera.zoom > _driveZoom) {
-      await _controller.camera.move(
-        camera.copyWith(center: centre, zoom: _driveZoom),
+      await _controller.camera.easeTo(
+        CameraOptions(center: centre, zoom: _driveZoom),
         duration: const Duration(milliseconds: 700),
       );
     }
@@ -840,20 +1362,33 @@ class _MapDemoPageState extends State<MapDemoPage> {
   /// reporting what it costs.
   Future<void> _startStress() async {
     if (_stressing) return;
-    final String assetPath;
+    final String? assetPath;
     try {
       assetPath = await _resolveModelPath();
     } catch (e) {
       setState(() => _modelError = 'could not read model: $e');
       return;
     }
+    if (assetPath == null) {
+      setState(
+        () => _modelError =
+            '3D models need a filesystem path the engine can open, which the '
+            'web tier does not have (see docs/decision-log.md)',
+      );
+      return;
+    }
+    // Bound to a non-nullable local: the null promotion above does not reach
+    // inside the setState closure below.
+    final glbPath = assetPath;
 
     final centre = _modelAnchor;
     // Pull back far enough that the whole field is in view, else most of the
     // models are off-screen and the number on screen means nothing.
-    final camera = await _controller.camera.getPosition();
-    await _controller.camera.move(
-      camera.copyWith(center: centre, zoom: 17, pitch: 55),
+    // No read-modify-write: a partial camera says "these three fields, leave
+    // the rest", which also cannot race the render thread the way an
+    // await-then-copyWith could.
+    await _controller.camera.easeTo(
+      CameraOptions(center: centre, zoom: 17, pitch: 55),
       duration: const Duration(milliseconds: 700),
     );
 
@@ -889,7 +1424,7 @@ class _MapDemoPageState extends State<MapDemoPage> {
         _controller.updateModel(
           MapLibreModel(
             id: w.id,
-            assetPath: assetPath,
+            assetPath: glbPath,
             point: LatLng(
               centreNow.latitude + w.y * latPerMetre,
               centreNow.longitude + w.x * lngPerMetre,
@@ -926,7 +1461,7 @@ class _MapDemoPageState extends State<MapDemoPage> {
       // Parts per model comes from the core's own count, so the draw-call figure
       // reflects what is actually submitted rather than a guess.
       // ignore: experimental_member_use
-      _partsPerModel = _controller.modelPartCount(assetPath) ?? 0;
+      _partsPerModel = _controller.modelPartCount(glbPath) ?? 0;
     });
   }
 
@@ -1040,11 +1575,13 @@ class _MapDemoPageState extends State<MapDemoPage> {
   /// Trackpad rotate gestures are not wired on the desktop tier yet, so this is
   /// the only way to get a bearing at all.
   Future<void> _rotateBy(double degrees) async {
-    final camera = await _controller.camera.getPosition();
+    final camera = await _controller.camera.getCamera();
     var bearing = (camera.bearing - degrees) % 360;
     if (bearing < 0) bearing += 360;
-    await _controller.camera.move(
-      camera.copyWith(bearing: bearing),
+    // gl-js `rotateTo`. Pass `around:` to turn about a screen point instead of
+    // the centre — but never alongside a centre, which mbgl would let win.
+    await _controller.camera.rotateTo(
+      bearing,
       duration: const Duration(milliseconds: 400),
     );
   }
@@ -1056,7 +1593,7 @@ class _MapDemoPageState extends State<MapDemoPage> {
   static const List<double> _pitchSteps = [0, 30, 60];
 
   Future<void> _cyclePitch() async {
-    final camera = await _controller.camera.getPosition();
+    final camera = await _controller.camera.getCamera();
     var next = _pitchSteps.first;
     for (var i = 0; i < _pitchSteps.length; i++) {
       if (camera.pitch < _pitchSteps[i] - 1) {
@@ -1065,36 +1602,66 @@ class _MapDemoPageState extends State<MapDemoPage> {
       }
       next = _pitchSteps[(i + 1) % _pitchSteps.length];
     }
-    await _controller.camera.move(
-      camera.copyWith(pitch: next),
+    await _controller.camera.easeTo(
+      CameraOptions(pitch: next),
       duration: const Duration(milliseconds: 400),
     );
   }
 
+  /// gl-js `zoomIn` / `zoomOut` — one level, eased, no read-modify-write.
   Future<void> _zoomBy(double delta) async {
-    final camera = await _controller.camera.getPosition();
-    await _controller.camera.move(
-      camera.copyWith(zoom: camera.zoom + delta),
-      duration: const Duration(milliseconds: 300),
-    );
+    const duration = Duration(milliseconds: 300);
+    if (delta > 0) {
+      await _controller.camera.zoomIn(duration: duration);
+    } else {
+      await _controller.camera.zoomOut(duration: duration);
+    }
   }
 
   Future<void> _flyToNextPlace() async {
     final (_, center, zoom) = _places[_placeIndex];
     _placeIndex = (_placeIndex + 1) % _places.length;
-    await _controller.camera.move(
-      MapCamera(center: center, zoom: zoom),
+    // A real engine-native flyTo — the van Wijk arc mbgl computes itself,
+    // replacing the Dart-side arc this app used to step. The Future completes
+    // when the flight ENDS, and a superseding move completes it too rather than
+    // leaving it hanging, which is what makes awaiting it safe.
+    await _controller.camera.flyTo(
+      CameraOptions(center: center, zoom: zoom),
       duration: const Duration(milliseconds: 2000),
     );
   }
 
   Future<void> _toggleStyle() async {
+    // Just swap the declarative property. Re-applying the scenario is
+    // [_onStyleLoaded]'s job, because only the engine knows when the new
+    // document is actually in.
     setState(() => _style = _style == _demotiles ? _liberty : _demotiles);
-    // A new style replaces the document, taking our sources and layers with it,
-    // so rebuild the scenario once it has settled. (Widget markers are
-    // unaffected — they live in Flutter, not the style.)
-    await Future<void>.delayed(const Duration(milliseconds: 700));
-    if (mounted) await _applyScenario();
+  }
+
+  /// Cycles the styleForms scenario through URL, inline document and asset.
+  void _nextStyleForm() {
+    setState(() {
+      _styleFormIndex = (_styleFormIndex + 1) % _styleForms.length;
+      _style = _styleForms[_styleFormIndex].$2;
+    });
+  }
+
+  /// Re-applies the scenario every time a style finishes loading.
+  ///
+  /// mbgl REPLACES the whole layer list on a style load, so every source, layer
+  /// and image this app added is gone the moment [_style] changes — and
+  /// `MapLibreMap.style` is declarative, so that can happen on any rebuild.
+  /// This callback is the only correct moment to put them back.
+  ///
+  /// It replaced `await Future.delayed(700ms)`, which was a guess: too short and
+  /// the layers were added to the outgoing style and lost, too long and the map
+  /// sat empty. Widget markers are unaffected either way — they live in Flutter,
+  /// not in the style document.
+  void _onStyleLoaded() {
+    if (!mounted) return;
+    setState(() => _styleLoadCount++);
+    _logDiagnostic('style loaded (#$_styleLoadCount) — re-applying scenario');
+    unawaited(_applyScenario());
   }
 
   // --- Markers ----------------------------------------------------------------
@@ -1142,27 +1709,486 @@ class _MapDemoPageState extends State<MapDemoPage> {
       case Scenario.hybrid:
         // Animated widgets, but only for what is on screen.
         return [
+          // `point` is null for a line or polygon feature; these layers only
+          // ever draw points, so anything else is not ours to promote.
           for (final f in _liveFeatures)
-            MapLibreMarker(
-              point: f.point,
-              // Clusters become animated bubbles carrying the engine's own
-              // point_count; single points become animated pins.
-              child: f.isCluster
-                  ? _PulsingCluster(count: f.pointCount)
-                  : const _PulsingMarker(),
-            ),
+            if (f.point case final point?)
+              MapLibreMarker(
+                point: point,
+                // Clusters become animated bubbles carrying the engine's own
+                // point_count; single points become animated pins.
+                child: f.isCluster
+                    ? _PulsingCluster(count: f.pointCount)
+                    : const _PulsingMarker(),
+              ),
         ];
 
       case Scenario.enginePoints:
       case Scenario.engineClusters:
       case Scenario.engineIcons:
       case Scenario.engineIconsFlat:
-      // Everything in this one is drawn by the engine from the typed style.
+      // Everything in these is drawn by the engine from the typed style.
       case Scenario.typedStyle:
+      case Scenario.geojsonFeatures:
+      case Scenario.cameraVerbs:
+      case Scenario.cameraConstraints:
+      case Scenario.diagnostics:
+      case Scenario.capabilities:
+      case Scenario.styleForms:
+      case Scenario.retainRuntimeStyle:
       // And these are drawn by the engine from a .glb.
       case Scenario.models3d:
       case Scenario.models3dStress:
         return const [];
+    }
+  }
+
+  /// A live readout of WHY the camera is moving.
+  ///
+  /// Drag, pinch, twist and shove the map and watch this change. mbgl cannot
+  /// tell these apart — its `CameraChangeMode` is only `{Immediate, Animated}`
+  /// — so every value here is synthesised by the Dart gesture layer. A twisting
+  /// pinch shows two reasons at once, which is why the payload is a Set.
+  Widget _reasonBadge() {
+    final gesture = _moveReasons.isGesture;
+    return PointerInterceptor(
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+        decoration: BoxDecoration(
+          color: (gesture ? Colors.teal : Colors.indigo).withValues(
+            alpha: 0.85,
+          ),
+          borderRadius: BorderRadius.circular(8),
+        ),
+        child: DefaultTextStyle(
+          style: const TextStyle(color: Colors.white, fontSize: 12),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(
+                gesture ? 'moving: user' : 'moving: app',
+                style: const TextStyle(fontWeight: FontWeight.bold),
+              ),
+              Text(_moveReasons.map((r) => r.name).join(' + ')),
+              Text(
+                'zoom ${_moveReasons.isZoom} · rotate ${_moveReasons.isRotation}'
+                ' · tilt ${_moveReasons.isTilt}',
+                style: const TextStyle(fontSize: 10, color: Colors.white70),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// What the last tap found, straight off [QueriedFeature].
+  ///
+  /// Every line here is something the old query result could not carry: the
+  /// geometry type (non-points were dropped outright), the feature id (parsed
+  /// and thrown away), and the properties of a fill or line feature (which
+  /// never arrived at all).
+  Widget _queryResultPanel() {
+    final at = _tappedAt;
+    return PointerInterceptor(
+      child: Container(
+        constraints: const BoxConstraints(maxWidth: 340),
+        padding: const EdgeInsets.all(10),
+        decoration: BoxDecoration(
+          color: Colors.black.withValues(alpha: 0.78),
+          borderRadius: BorderRadius.circular(8),
+        ),
+        child: DefaultTextStyle(
+          style: const TextStyle(color: Colors.white, fontSize: 12),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Text(
+                'queryRenderedFeatures',
+                style: TextStyle(fontWeight: FontWeight.bold),
+              ),
+              if (at == null)
+                const Text('Tap the map — the region and the route answer too.')
+              else ...[
+                Text(
+                  'at ${at.latitude.toStringAsFixed(3)}, '
+                  '${at.longitude.toStringAsFixed(3)}',
+                  style: const TextStyle(color: Colors.white70),
+                ),
+                const SizedBox(height: 4),
+                if (_tapped.isEmpty)
+                  const Text('nothing drawn here')
+                else
+                  for (final feature in _tapped.take(4))
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 4),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            '${feature.geometry?.type ?? "no geometry"}'
+                            '  id: ${feature.id ?? "—"}',
+                            style: const TextStyle(
+                              color: Colors.tealAccent,
+                              fontWeight: FontWeight.bold,
+                            ),
+                          ),
+                          Text(
+                            feature.properties.isEmpty
+                                ? '(no properties)'
+                                : feature.properties.entries
+                                      .map((e) => '${e.key}: ${e.value}')
+                                      .join('  ·  '),
+                            style: const TextStyle(color: Colors.white70),
+                          ),
+                        ],
+                      ),
+                    ),
+                if (_tapped.length > 4)
+                  Text(
+                    '+ ${_tapped.length - 4} more',
+                    style: const TextStyle(color: Colors.white54),
+                  ),
+              ],
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// Live engine reports: `controller.onError`, `onStyleLoaded` and
+  /// `onStyleImageMissing`.
+  ///
+  /// Before this channel existed every one of these was a blank or half-drawn
+  /// map and no signal at all — the failures are asynchronous, so none of them
+  /// could be caught as a thrown exception.
+  Widget _diagnosticsPanel() {
+    return PointerInterceptor(
+      child: Container(
+        constraints: const BoxConstraints(maxWidth: 460, maxHeight: 220),
+        padding: const EdgeInsets.all(10),
+        decoration: BoxDecoration(
+          color: Colors.black.withValues(alpha: 0.8),
+          borderRadius: BorderRadius.circular(8),
+        ),
+        child: DefaultTextStyle(
+          style: const TextStyle(color: Colors.white, fontSize: 11),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Row(
+                children: [
+                  const Expanded(
+                    child: Text(
+                      'Engine diagnostics',
+                      style: TextStyle(
+                        fontWeight: FontWeight.bold,
+                        fontSize: 12,
+                      ),
+                    ),
+                  ),
+                  IconButton(
+                    tooltip: 'Hide',
+                    iconSize: 16,
+                    color: Colors.white70,
+                    onPressed: () => setState(() => _showDiagnostics = false),
+                    icon: const Icon(Icons.close),
+                  ),
+                ],
+              ),
+              Flexible(
+                child: SingleChildScrollView(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      if (_diagnostics.isEmpty)
+                        const Text(
+                          'Nothing reported yet. "Break something" below '
+                          'provokes three different failures.',
+                          style: TextStyle(color: Colors.white54),
+                        ),
+                      for (final line in _diagnostics)
+                        Padding(
+                          padding: const EdgeInsets.only(bottom: 2),
+                          child: Text(
+                            line,
+                            style: TextStyle(
+                              color: line.startsWith('style loaded')
+                                  ? Colors.greenAccent
+                                  : Colors.orangeAccent,
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// Provokes three genuinely different failures, to show they all arrive.
+  void _breakSomething() {
+    final layers = _controller.style;
+    // 1. A command that cannot be applied: mbgl returns a null unique_ptr, and
+    //    the shim now reports it instead of discarding it.
+    layers.removeLayer('a-layer-that-was-never-added');
+    // 2. A source a layer still references — the failure that looks exactly
+    //    like the call doing nothing.
+    layers
+      ..addSource(
+        'diag-src',
+        GeoJsonSource(data: GeoJsonData.points(const [_turku])),
+      )
+      ..addLayer(
+        const CircleLayer(
+          id: 'diag-layer',
+          source: 'diag-src',
+          circleRadius: StyleValue(0),
+        ),
+      )
+      ..removeSource('diag-src')
+      // 3. A font no style serves. mbgl 404s the glyph range and reports it
+      //    ONLY through its log — MapObserver::onGlyphsError never fires — so
+      //    this line is what proves the log observer is wired.
+      ..addLayer(
+        const SymbolLayer(
+          id: 'diag-bad-font',
+          source: 'diag-src',
+          textField: StyleValue('x'),
+          textFont: StyleValue(['No Such Font Regular']),
+        ),
+      );
+  }
+
+  /// What this renderer can do, and the value types that describe it.
+  ///
+  /// Everything shown is computed live: the tiers genuinely differ, and
+  /// [MapLibreCapabilities] is the supported way to ask rather than calling
+  /// something and watching it no-op.
+  Widget _capabilitiesPanel() {
+    final capabilities = _controller.capabilities;
+    // LatLngBounds over the dataset this scenario draws — mbgl's own shape,
+    // south-west/north-east, never gl-js's longitude-first ordering.
+    final bounds = LatLngBounds.fromPoints(
+      _dataset(_engineCounts[_engineCountIndex]),
+    );
+    // A PARTIAL camera: "zoom to 6, leave everything else" without a
+    // read-modify-write that races the render thread.
+    const partial = CameraOptions(zoom: 6);
+
+    return PointerInterceptor(
+      child: Container(
+        constraints: const BoxConstraints(maxWidth: 460, maxHeight: 460),
+        padding: const EdgeInsets.all(12),
+        decoration: BoxDecoration(
+          color: Colors.white.withValues(alpha: 0.94),
+          borderRadius: BorderRadius.circular(8),
+        ),
+        child: SingleChildScrollView(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Text(
+                'controller.capabilities',
+                style: TextStyle(fontWeight: FontWeight.bold),
+              ),
+              _kv('projection', '${capabilities.projection}'),
+              _kv('style layers', '${capabilities.styleLayers}'),
+              _kv('3D models', '${capabilities.models}'),
+              _kv('rotate / tilt', '${capabilities.rotateAndTilt}'),
+              _kv('Dart gestures', '${capabilities.gestures}'),
+              _kv('engine events', '${capabilities.events}'),
+              _kv('camera commands', '${capabilities.cameraCommands}'),
+              const Divider(),
+              const Text(
+                'LatLngBounds over the engine dataset',
+                style: TextStyle(fontWeight: FontWeight.bold),
+              ),
+              _kv('south-west', '${bounds.southwest}'),
+              _kv('north-east', '${bounds.northeast}'),
+              _kv('centre', '${bounds.center}'),
+              _kv('crosses antimeridian', '${bounds.crossesAntimeridian}'),
+              const Divider(),
+              const Text(
+                'CameraOptions — a partial camera',
+                style: TextStyle(fontWeight: FontWeight.bold),
+              ),
+              _kv('options', '$partial'),
+              const Divider(),
+              const Text(
+                'LatLng hardening',
+                style: TextStyle(fontWeight: FontWeight.bold),
+              ),
+              const Text(
+                'mbgl::LatLng THROWS on these, and a C++ throw crossing the FFI '
+                'boundary is undefined behaviour rather than a catchable error.',
+                style: TextStyle(fontSize: 11),
+              ),
+              _kv('sanitized(120, 190)', '${LatLng.sanitized(120, 190)}'),
+              _kv(
+                'sanitized(NaN, NaN)',
+                '${LatLng.sanitized(double.nan, double.nan)}',
+              ),
+              _kv(
+                'LatLng(60.45, 190).wrapped()',
+                '${const LatLng(60.45, 190).wrapped()}',
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _kv(String key, String value) => Padding(
+    padding: const EdgeInsets.symmetric(vertical: 2),
+    child: Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        SizedBox(
+          width: 170,
+          child: Text(key, style: const TextStyle(color: Colors.black54)),
+        ),
+        Expanded(child: Text(value)),
+      ],
+    ),
+  );
+
+  /// Runs the gl-js camera verbs in sequence, so the difference between them is
+  /// visible rather than described.
+  ///
+  /// Each `await` here returns when the ENGINE says the transition ended — not
+  /// after a timer — so the steps cannot overlap. That is the completion
+  /// contract: a Future resolves on transition end, and a superseded transition
+  /// resolves too rather than hanging.
+  Future<void> _runCameraTour() async {
+    if (!_controller.capabilities.cameraCommands) {
+      _logDiagnostic('this tier has no engine camera commands');
+      return;
+    }
+    final camera = _controller.camera;
+    _logDiagnostic('camera tour: jumpTo(zoom) — partial, nothing else changes');
+    // A PARTIAL camera: no centre, no bearing, no read-modify-write.
+    await camera.jumpTo(const CameraOptions(zoom: 5));
+    await Future<void>.delayed(const Duration(milliseconds: 400));
+
+    _logDiagnostic('easeTo — a straight eased line (unreachable before)');
+    await camera.easeTo(
+      CameraOptions(center: _stockholm, zoom: 9),
+      duration: const Duration(milliseconds: 900),
+    );
+
+    _logDiagnostic('flyTo — the van Wijk arc, computed by the engine');
+    await camera.flyTo(
+      CameraOptions(center: _london, zoom: 11),
+      duration: const Duration(milliseconds: 1800),
+    );
+
+    _logDiagnostic('rotateTo + resetNorth');
+    await camera.rotateTo(45, duration: const Duration(milliseconds: 600));
+    await camera.resetNorth(duration: const Duration(milliseconds: 600));
+
+    _logDiagnostic('zoomIn / zoomOut about a CORNER, not the centre');
+    // Anchoring on a corner is the only way to see that the anchor survives:
+    // mbgl drops it whenever a centre is set, and a centre-anchored zoom looks
+    // identical either way because the centre is a fixed point.
+    await camera.zoomIn(
+      around: Offset.zero,
+      duration: const Duration(milliseconds: 600),
+    );
+    await camera.zoomOut(
+      around: Offset.zero,
+      duration: const Duration(milliseconds: 600),
+    );
+
+    final where = await camera.getBounds();
+    _logDiagnostic(
+      where == null
+          ? 'camera tour done'
+          : 'camera tour done — visible '
+                '${where.south.toStringAsFixed(1)}..'
+                '${where.north.toStringAsFixed(1)} N',
+    );
+  }
+
+  /// gl-js `setMaxBounds` — the WHOLE VIEWPORT is kept inside the box.
+  ///
+  /// mbgl's own `BoundOptions.bounds` constrains only the camera CENTRE under
+  /// that same word, so the controller sets the constrain mode too. Driven by
+  /// the scenario rather than a button, so leaving the scenario always takes
+  /// the constraint back off.
+  Future<void> _applyConstraints({required bool on}) async {
+    final camera = _controller.camera;
+    if (on) {
+      await camera.setMaxBounds(
+        const LatLngBounds(
+          southwest: LatLng(54.0, 4.0),
+          northeast: LatLng(71.0, 32.0),
+        ),
+      );
+      await camera.setMinZoom(3);
+      await camera.setMaxZoom(12);
+      await camera.fitBounds(
+        const LatLngBounds(
+          southwest: LatLng(54.0, 4.0),
+          northeast: LatLng(71.0, 32.0),
+        ),
+        transition: CameraTransition.ease,
+      );
+      _logDiagnostic('constrained: viewport locked to the Nordics, zoom 3..12');
+      final limits = await camera.getConstraints();
+      if (limits != null) _logDiagnostic('constraints now: $limits');
+    } else {
+      await camera.setMaxBounds(null);
+      await camera.setMinZoom(0);
+      await camera.setMaxZoom(22);
+      _logDiagnostic('unconstrained');
+    }
+  }
+
+  /// Frames the camera on the engine dataset — gl-js `fitBounds`.
+  ///
+  /// This used to be a hand-rolled approximation: [LatLngBounds.center] plus a
+  /// zoom guessed from the span, because `fitBounds` did not exist. The engine
+  /// does it properly — it knows the viewport's aspect ratio, the padding and
+  /// the projection — so the box actually ends up on screen instead of roughly
+  /// on screen.
+  ///
+  /// The padding keeps the data clear of the scenario bar and the control
+  /// column, which is what [EdgeInsets] is for at this boundary.
+  Future<void> _fitToData() async {
+    final bounds = LatLngBounds.fromPoints(
+      _dataset(_engineCounts[_engineCountIndex]),
+    );
+    await _controller.camera.fitBounds(
+      bounds,
+      padding: const EdgeInsets.only(
+        top: 140,
+        left: 24,
+        right: 220,
+        bottom: 80,
+      ),
+      transition: CameraTransition.fly,
+      duration: const Duration(milliseconds: 900),
+    );
+    // And prove it worked, with the engine's own answer rather than ours.
+    final visible = await _controller.camera.getBounds();
+    if (visible != null && mounted) {
+      _logDiagnostic(
+        'fitBounds → visible ${visible.south.toStringAsFixed(2)}..'
+        '${visible.north.toStringAsFixed(2)} N, '
+        '${visible.west.toStringAsFixed(2)}..'
+        '${visible.east.toStringAsFixed(2)} E',
+      );
     }
   }
 
@@ -1175,20 +2201,47 @@ class _MapDemoPageState extends State<MapDemoPage> {
       body: Stack(
         children: [
           Positioned.fill(
-            child: MapLibreMap(
-              controller: _controller,
-              style: _style,
-              options: const MapOptions(
-                initialCamera: MapCamera(center: LatLng(64.5, 26.0), zoom: 4.2),
+            child: Builder(
+              builder: (context) => MapLibreMap(
+                controller: _controller,
+                style: _style,
+                options: const MapOptions(
+                  initialCamera: MapCamera(
+                    center: LatLng(64.5, 26.0),
+                    zoom: 4.2,
+                  ),
+                ),
+                retainRuntimeStyle: _retainRuntimeStyle,
+                markers: _buildMarkers(),
+                // Fires on EVERY style load, so a style swap re-applies the
+                // scenario the moment the new document is in — this replaced a
+                // hardcoded 700 ms delay, which was a guess that raced.
+                onStyleLoaded: _onStyleLoaded,
+                onTap: switch (_scenario) {
+                  Scenario.interaction => (tap) => setState(
+                    () => _dropped.add(tap.point),
+                  ),
+                  Scenario.geojsonFeatures => _queryAtTap,
+                  _ => null,
+                },
               ),
-              markers: _buildMarkers(),
-              onTap: _scenario == Scenario.interaction
-                  ? (point) => setState(() => _dropped.add(point))
-                  : null,
             ),
           ),
+          // Nothing here is wrapped in anything to keep the wheel off the map:
+          // an overlay that hit-tests opaquely — every Card and button below —
+          // already stops it. The gaps BETWEEN the floating controls are not
+          // covered, and scrolling there zooms, which is right: that gap is the
+          // map.
           Positioned(top: 12, left: 12, right: 12, child: _scenarioBar()),
           const Positioned(bottom: 12, left: 12, child: _FrameStats()),
+          if (_moveReasons.isNotEmpty)
+            Positioned(bottom: 60, left: 12, child: _reasonBadge()),
+          if (_scenario == Scenario.geojsonFeatures)
+            Positioned(top: 140, left: 12, child: _queryResultPanel()),
+          if (_showDiagnostics)
+            Positioned(top: 140, right: 12, child: _diagnosticsPanel()),
+          if (_showCapabilities)
+            Positioned(top: 140, left: 12, child: _capabilitiesPanel()),
           if (_stressing) Positioned(left: 12, bottom: 96, child: _modelHud()),
           if (_modelError != null)
             Positioned(
@@ -1221,12 +2274,55 @@ class _MapDemoPageState extends State<MapDemoPage> {
                     style: TextStyle(color: Colors.white70, fontSize: 12),
                   ),
                   const SizedBox(width: 8),
+                  if (!_ready) ...[
+                    const SizedBox(
+                      width: 12,
+                      height: 12,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 2,
+                        color: Colors.white70,
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Text(
+                      // Says WHICH half is outstanding. A style that 404s never
+                      // completes onReady — correctly, since gl-js never fires
+                      // `load` either — so an unexplained spinner would be
+                      // indistinguishable from a hang.
+                      'waiting for '
+                      '${!_controller.isAttached
+                          ? "the map"
+                          : !_styleSeen
+                          ? "the style"
+                          : "the first frame"}'
+                      '${_waitingSeconds > 2 ? " (${_waitingSeconds}s)" : ""}…',
+                      style: const TextStyle(
+                        color: Colors.white70,
+                        fontSize: 12,
+                      ),
+                    ),
+                  ],
+                  // Disabled until the map is ready — switching scenarios adds
+                  // engine layers, and mbgl drops everything added before the
+                  // style lands. Without the spinner above, that greyed-out
+                  // control reads as broken rather than as "not yet".
+                  // Present but DISABLED until the map is ready — switching
+                  // scenarios adds engine layers, and mbgl drops everything
+                  // added before the style lands. Kept in the tree rather than
+                  // removed so the bar does not jump, and so a test can see it;
+                  // the spinner above is what stops a greyed-out control
+                  // reading as broken.
                   DropdownButton<Scenario>(
                     value: _scenario,
                     dropdownColor: Colors.black87,
                     style: const TextStyle(color: Colors.white, fontSize: 13),
                     underline: const SizedBox.shrink(),
-                    onChanged: _ready
+                    // Enabled as soon as the map is ATTACHED, not on onReady.
+                    // Gating the whole demo on a successful style load meant one
+                    // slow or 404ing style made the app untestable, and
+                    // _applyScenario re-runs from onStyleLoaded anyway — so
+                    // switching early is safe.
+                    onChanged: _controller.isAttached
                         ? (s) => s == null ? null : _selectScenario(s)
                         : null,
                     items: [
@@ -1333,11 +2429,35 @@ class _MapDemoPageState extends State<MapDemoPage> {
             Icons.flight,
             _flyToNextPlace,
           ),
-          _mini(
-            _style == _demotiles ? 'Demotiles' : 'Liberty',
-            Icons.map_outlined,
-            _toggleStyle,
-          ),
+          // The styleForms scenario drives the style itself, so the global
+          // toggle would fight it.
+          if (_scenario != Scenario.styleForms)
+            _mini(
+              _style == _demotiles ? 'Demotiles' : 'Liberty',
+              Icons.map_outlined,
+              _toggleStyle,
+            ),
+          // Scenario-specific actions only appear for their scenario, so the
+          // control bar stays the set of things that make sense ANYWHERE. Each
+          // demo is a Scenario case; this is not a second menu.
+          if (_scenario == Scenario.cameraVerbs) ...[
+            _mini('Replay the tour', Icons.replay, _runCameraTour),
+            _mini('Fit to data', Icons.crop_free, _fitToData),
+          ],
+          if (_scenario == Scenario.diagnostics)
+            _mini('Break something again', Icons.bug_report, _breakSomething),
+          if (_scenario == Scenario.retainRuntimeStyle)
+            _mini(
+              _retainRuntimeStyle ? 'Retain: ON' : 'Retain: OFF',
+              _retainRuntimeStyle ? Icons.lock : Icons.lock_open,
+              () => setState(() => _retainRuntimeStyle = !_retainRuntimeStyle),
+            ),
+          if (_scenario == Scenario.styleForms)
+            _mini(
+              'Form: ${_styleForms[_styleFormIndex].$1}',
+              Icons.data_object,
+              _nextStyleForm,
+            ),
         ],
       ),
     );
@@ -1405,7 +2525,7 @@ class _MapDemoPageState extends State<MapDemoPage> {
       padding: const EdgeInsets.only(top: 8),
       child: FloatingActionButton.extended(
         heroTag: label,
-        onPressed: _ready ? onPressed : null,
+        onPressed: _controller.isAttached ? onPressed : null,
         icon: Icon(icon),
         label: Text(label),
       ),
@@ -1435,7 +2555,7 @@ class _Dot extends StatelessWidget {
 
 /// Padding around a marker being rasterized into an engine icon.
 ///
-/// [MapLibreLayersController.rasterizeWidget] captures exactly the box it is
+/// [MapLibreStyleController.rasterizeWidget] captures exactly the box it is
 /// given, so anything drawn OUTSIDE the child's bounds — a shadow, a glow — is
 /// clipped at the edges. Framing the child leaves room for it.
 class _IconFrame extends StatelessWidget {

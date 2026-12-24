@@ -75,15 +75,17 @@ void main(List<String> args) async {
     final src = packageRoot.resolve('src/');
     final targetOS = input.config.code.targetOS;
 
-    // iOS is the EXPERIMENTAL core-on-mobile path (CLAUDE.md §3): the mobile tier ships
-    // the MapLibre Apple SDK by default, and a dart-define selects the mbgl-core path at
-    // the Dart layer. mbgl-core is built for BOTH iOS device and Simulator: the CMake arm
-    // weak-links Metal on the Simulator (whose stub omits MTLIOErrorDomain/MTLTensorDomain),
-    // and Apple-Silicon Simulators have a real host-GPU Metal, so the core renders there
-    // too. KNOWN POC LIMITATION: the hook can't see the dart-define, so SDK-only iOS builds
-    // also bundle mbgl-core (build time + ~binary size); the production fix is a separate
-    // opt-in package (federation endorses one impl per platform). Other platforms
-    // (macOS/Linux/Windows) always build.
+    // mbgl-core is the default renderer on every platform (CLAUDE.md §3), so every
+    // arm builds it; the native SDKs live in separate opt-in packages, which is what
+    // build-time-excludes them. The old dart-define escape hatch, and the "SDK-only
+    // iOS builds still bundle mbgl-core" limitation it caused, are both gone —
+    // federation endorses one implementation per platform.
+    //
+    // iOS builds for BOTH device and Simulator: the CMake arm weak-links Metal on the
+    // Simulator (whose stub omits MTLIOErrorDomain/MTLTensorDomain), and Apple-Silicon
+    // Simulators have a real host-GPU Metal, so the core renders there too — which
+    // makes the Simulator a genuine verification target for this tier, not just a
+    // compile check.
 
     // Windows: mbgl-core's deps (ANGLE for EGL/GLES, curl, libpng/jpeg/webp, libuv,
     // dlfcn-win32) come from vcpkg. Provision them and hand CMake the vcpkg toolchain
@@ -117,9 +119,23 @@ void main(List<String> args) async {
     // The hooks runner caches build outputs keyed on the hook + config, not the
     // native sources; declare them so edits to the shim or CMake config trigger
     // a rebuild. (mbgl-core itself is pinned by the submodule revision.)
+    //
+    // Anything omitted here is silently stale: the build reports success and
+    // reuses the previous dylib, so the edit appears not to work. The model /
+    // glTF sources and the patches were both missing for exactly that reason —
+    // and a patch is doubly deceptive, because even a forced rebuild skips one
+    // whose marker is already in the tree, so a patch edit also needs
+    // `git -C third_party/maplibre-native checkout -- .` to take effect.
     output.dependencies.addAll([
       src.resolve('maplibre_flutter_core.cpp'),
       src.resolve('maplibre_flutter_core.h'),
+      // Compiled into EVERY arm by src/CMakeLists.txt (_shim_sources), not just
+      // the Metal one — the 3D model layer and its .glb reader are
+      // backend-agnostic.
+      src.resolve('maplibre_flutter_core_model.cpp'),
+      src.resolve('maplibre_flutter_core_model.hpp'),
+      src.resolve('maplibre_flutter_core_gltf.cpp'),
+      src.resolve('maplibre_flutter_core_gltf.hpp'),
       src.resolve('maplibre_flutter_core_metal.h'),
       src.resolve('maplibre_flutter_core_metal.mm'),
       src.resolve('maplibre_flutter_core_sim_stubs.mm'),
@@ -133,16 +149,20 @@ void main(List<String> args) async {
       src.resolve('maplibre_flutter_core_android_present.h'),
       src.resolve('maplibre_flutter_core_android_present.cpp'),
       src.resolve('CMakeLists.txt'),
+      src.resolve('cmake/toolchain_flags.cmake'),
+      // Derived from the same list the applier walks, so a new patch cannot be
+      // added without becoming a build input.
+      for (final p in _submodulePatches) packageRoot.resolve(p.patch),
     ]);
   });
 }
 
-/// Applies our committed patches to the vendored mbgl-native submodule.
+/// The patches applied to the vendored mbgl-native submodule, in the order they
+/// must be applied — order is load-bearing, see the sampler-repeat entry.
 ///
-/// Idempotent: each patch is skipped when its marker string is already present
-/// (so re-builds and a dev's already-patched tree are no-ops). Fails loudly if a
-/// patch is missing or cannot be applied, so a source build never silently
-/// produces a core without the fix.
+/// Top-level so `output.dependencies` can be derived from it: a patch that is
+/// not a declared build input can be edited without triggering a rebuild, and
+/// the change then silently never reaches the dylib.
 ///
 /// `windows-dns-os-resolve.patch`: curl's asynchronous DNS resolvers do not work
 /// under our libuv-driven curl multi-socket loop on Windows (the threaded
@@ -150,117 +170,284 @@ void main(List<String> args) async {
 /// nameservers), so tile/style requests never resolve and the map stays blank.
 /// The patch resolves through the OS resolver and pre-seeds curl's address cache
 /// via CURLOPT_RESOLVE (Windows-only `#ifdef`, a no-op on other platforms).
+const _submodulePatches = [
+  (
+    file: 'platform/default/src/mbgl/storage/http_file_source.cpp',
+    marker: 'resolveHostViaOS',
+    patch: 'patches/windows-dns-os-resolve.patch',
+  ),
+  // Centre-anchored text is centred on its actual ink, not on Shaping::yOffset.
+  //
+  // mbgl positions text vertically from a hardcoded constant — `Shaping::yOffset
+  // = -17` (of ONE_EM = 24), whose own declaration says "The y offset *should*
+  // be part of the font metadata". It stands in for the font's baseline metrics,
+  // so any font whose real metrics differ renders centre-anchored text
+  // off-centre. maplibre-gl-js carries the identical constant
+  // (SHAPING_DEFAULT_OFFSET in src/symbol/shaping.ts), so this is upstream
+  // behaviour, not a native-tier divergence.
+  //
+  // It is most visible on line-placed labels, which should straddle the line but
+  // sit above it. Measured with Liberation Sans NLSFI at text-size 15: the ink
+  // spanned -9.80..+1.74 px across the line (4.0 px high) at every one of 24
+  // orientations; with this patch it spans -5.75..+5.73 px, centred to within
+  // 0.25 px. See carta-polaris/flutter-poc/lib/dev/line_anchor_probe.dart.
+  //
+  // The glyphs already carry what is needed: the quad builder places each at
+  // `y - metrics.top * scale` spanning `metrics.height * scale`, so align() can
+  // measure the shaped ink and centre that instead. Only centre anchors are
+  // touched — top/bottom anchors mean "align this edge" and were already right.
+  (
+    file: 'src/mbgl/text/shaping.cpp',
+    marker: 'MBL_TEXT_CENTRE_ON_INK',
+    patch: 'patches/text-centre-anchor-on-ink.patch',
+  ),
+  // Windows Vulkan zero-copy: enable the D3D11<->Vulkan external-memory extensions
+  // (and the instance Properties2 extension for the device-LUID query) so the
+  // Vulkan->D3D11 shared-texture present can import mbgl's rendered image. The added
+  // device extensions are enabled-if-available (never required for device selection),
+  // and the code is #ifdef _WIN32-guarded + only compiled under the Vulkan backend, so
+  // this is inert on the macOS (Metal) and Linux (GL) tiers.
+  (
+    file: 'src/mbgl/vulkan/renderer_backend.cpp',
+    marker: 'MBL_WIN32_EXTERNAL_MEMORY',
+    patch: 'patches/windows-vulkan-external-memory.patch',
+  ),
+  // Metal: make 3D custom-drawable geometry actually depth-test. mtl::Drawable
+  // deliberately skips setting its own depth/stencil state when is3D ("handled
+  // by the layer group", drawable.cpp:244) — but mtl::TileLayerGroup only
+  // computed features3d INSIDE `if (stencilTiles && !empty())`. A layer group
+  // with no stencil tiles (which is every CustomDrawableLayer) therefore left
+  // features3d false and set no depth state at all, so 3D geometry fell back to
+  // painter's order: models did not occlude behind fill-extrusion buildings and
+  // did not even self-occlude (a mesh's back faces painted over its front ones).
+  // The patch hoists the scan out of that guard; stencil3d stays gated on
+  // stencil tiles, so tiled layers are unaffected. Metal-only: the GL
+  // (drawable_gl.cpp:46) and Vulkan (drawable.cpp:274) drawables already honour
+  // is3D themselves, so Linux/Android/Windows never had this bug.
+  (
+    file: 'src/mbgl/mtl/tile_layer_group.cpp',
+    marker: 'MBL_CUSTOM_3D_DEPTH',
+    patch: 'patches/metal-custom-drawable-3d-depth.patch',
+  ),
+  // Directional lighting for custom geometry, across all four backends.
+  //
+  // mbgl's CustomGeometryShader is texture x tint with no normals, so 3D models
+  // render completely flat — the single biggest thing between a model and
+  // looking placed in the scene. This adds a NORMAL vertex attribute and a light
+  // vec4 to the drawable UBO, plus a half-lambert term in the shader.
+  //
+  // The light is in the drawable's own MODEL space rather than world space, so
+  // no normal matrix is needed and callers rotate the world light by the model's
+  // yaw — which is what keeps a turning model consistently lit. Alpha is left
+  // untouched so blended parts stay blended.
+  //
+  // Touches shader_defines, the shared UBO, all four backend shaders and their
+  // attribute tables, plus Interface::GeometryVertex and the attribute wiring.
+  // VERIFIED ON METAL ONLY; the GL, Vulkan and WebGPU edits are mechanical
+  // mirrors and unverified on hardware.
+  (
+    file: 'include/mbgl/shaders/custom_geometry_ubo.hpp',
+    marker: 'MBL_CUSTOM_GEOMETRY_LIGHTING',
+    patch: 'patches/custom-geometry-lighting.patch',
+  ),
+  // Metal: let custom-geometry textures honour REPEAT wrapping. The Metal
+  // CustomGeometryShader declares `constexpr sampler` INSIDE the shader, and a
+  // Metal constexpr sampler defaults to address::clamp_to_edge, so it ignores
+  // the wrap state mbgl sets on the Texture2D. The GL and Vulkan variants
+  // sample through a sampler2D whose wrap mbgl does control, so only Metal was
+  // affected. glTF defaults to REPEAT and real models tile (the Khronos
+  // BoxTextured sample spans u=[0,6], one unit per face), so clamping collapsed
+  // them to a single edge colour that reads as "the texture never bound".
+  // Switching to address::repeat is safe: UVs inside [0,1] never sample outside
+  // the texture, so clamp and repeat are indistinguishable for them.
+  //
+  // MUST COME AFTER the lighting patch, and is then normally a no-op: the
+  // lighting patch was generated from a working tree that already had this
+  // applied, so it carries this change (and this marker) with it. In the other
+  // order neither patch applies to a fresh tree and a source build fails —
+  // which it did, invisibly, on any machine whose submodule had been patched
+  // incrementally in the historical order. Kept as its own entry so the
+  // rationale above stays with the change, and so it still applies if the
+  // lighting patch is ever regenerated without it.
+  (
+    file: 'include/mbgl/shaders/mtl/custom_geometry.hpp',
+    marker: 'MBL_CUSTOM_GEOMETRY_REPEAT',
+    patch: 'patches/metal-custom-geometry-sampler-repeat.patch',
+  ),
+  // Metal: attach the stencil buffer on the iOS Simulator, so tile clipping
+  // masks actually clip there.
+  //
+  // mtl::HeadlessBackend asks for an offscreen texture with depth AND stencil,
+  // but mtl::OffscreenTextureResource creates the stencil texture inside
+  // `#if !TARGET_OS_SIMULATOR` — because Metal requires a pipeline's depth and
+  // stencil attachment formats to match, which is exactly why the DEPTH texture
+  // is allocated as the combined PixelFormatDepth32Float_Stencil8 on the
+  // Simulator (Texture2D::getMetalPixelFormat). Upstream then never attaches
+  // those stencil bits, so the render pass has a nil stencilAttachment texture,
+  // Context::makeDepthStencilState's `if (stencilTarget->texture())` is false,
+  // and NO stencil descriptor is ever applied — every stencil test passes.
+  //
+  // renderTileClippingMasks therefore stops clipping: each tile draws its full
+  // BUFFERED geometry over its neighbours. Same-colour fills hide it, but any
+  // geometry along the tile-clip edge (a fill-outline-color, a polygon
+  // boundary) gets drawn on both sides of every boundary — a pair of grey seam
+  // lines straddling each tile edge, ~2x the tile buffer apart. This is the
+  // real cause of the "faint sim-only tile seams" the 2026-06-19 entry in
+  // docs/decision-log.md wrote off as a simulator Metal-translation quirk.
+  //
+  // Simulator-only by construction: everywhere else `stencilTexture` exists, so
+  // the new branch is dead. VERIFIED by forcing both simulator `#if`s on macOS:
+  // without this, a Liberty frame differs from the correct one on 2.05% of
+  // pixels, concentrated in one 16px band per tile boundary; with it, the frame
+  // is pixel-identical to the correct one (0 differing pixels).
+  //
+  // Upstream-PR candidate, alongside the text-centring patch.
+  (
+    file: 'src/mbgl/mtl/offscreen_texture.cpp',
+    marker: 'MBL_SIM_STENCIL_ATTACHMENT',
+    patch: 'patches/metal-simulator-stencil-attachment.patch',
+  ),
+  // Offline downloads abort the process under the DEFAULT tile server options.
+  //
+  // mbgl builds a std::regex out of a TileServerOptions URL template without
+  // escaping the template's literal text, and in the ECMAScript grammar an
+  // unescaped `{` opens a quantifier. Two of the three built-in configurations
+  // carry a brace that is not one of the five tokens createTokenMap knows —
+  // MapLibre's glyphs template is "/font/{fontstack}/{start}-{end}.pbf" and its
+  // sprites template is "/{path}/sprite{scale}.{format}" — so constructing the
+  // regex throws std::regex_error(error_badbrace).
+  //
+  // Nothing catches it: canonicalize{Source,Glyph,Sprite}URL are called only
+  // from OfflineDownload::activateDownload, on mbgl's file-source thread.
+  // `mbl_offline_set_download_state(id, Active)` against demotiles therefore
+  // killed the host process, which is what stopped offline support shipping the
+  // first time (see docs/offline-design.md).
+  //
+  // Escaping alone would have turned the abort into a silent wrong answer: the
+  // gate (isNormalizedSourceURL) recognised any `{...}` while the extractor
+  // (createTokenMap) recognises five names, so a template with an unrecognised
+  // token passed the gate and came back with an empty map — rebuilding every
+  // glyph range in the style as "maplibre://fonts". Both now compile the
+  // template the same way, so the gate accepts exactly what the extractor can
+  // read.
+  //
+  // Upstream-PR candidate, and the only one of the three we carry that ships
+  // with a committed reproduction: `offline_url_probe` (ctest label `hermetic`)
+  // asserts the crashing cases AND the MapTiler expectations from mbgl's own
+  // test/util/mapbox.test.cpp that the patch must not change.
+  (
+    file: 'src/mbgl/util/mapbox.cpp',
+    marker: 'MBL_URL_TEMPLATE_ESCAPE',
+    patch: 'patches/offline-url-template-regex.patch',
+  ),
+  // Two more ways the offline download path kills the process, both found while
+  // fixing the one above and both the same shape: an unchecked value on mbgl's
+  // database thread, where an app has nothing to catch.
+  //
+  //   * `parser.parse(*styleResponse.data)` dereferences a null `shared_ptr`
+  //     when the style request answers with no content — an HTTP 204, or a
+  //     stored resource whose blob is NULL. `Response::data` is documented as
+  //     present only for non-error, non-notModified responses, and every OTHER
+  //     consumer in mbgl checks `noContent` first (style_impl, tile_source,
+  //     sprite_loader, geojson_source); offline_download is the one that does
+  //     not, in both `activateDownload` and `getStatus`.
+  //   * `queueTiles` reads `tileset.tiles[0]` with `operator[]`, and a TileJSON
+  //     carrying `"tiles": []` converts successfully — conversion/tileset.cpp
+  //     only rejects a missing or non-array member. The render path uses `at()`
+  //     for the same read (tile_loader_impl.hpp); this is the one place that
+  //     reads past the end.
+  //
+  // Both are upstream-PR candidates alongside the URL-template patch, and both
+  // are one-line guards that return early: a region that cannot be enumerated
+  // stops, which is what `requiredResourceCountIsPrecise` staying false already
+  // means to a caller.
+  (
+    file: 'platform/default/src/mbgl/storage/offline_download.cpp',
+    marker: 'MBL_OFFLINE_NULL_GUARDS',
+    patch: 'patches/offline-download-null-guards.patch',
+  ),
+  // Let the embedder add HTTP request headers, scoped by URL prefix — the only
+  // way to authenticate to a provider that wants an `Authorization` header
+  // rather than a query parameter, which is most enterprise deployments.
+  //
+  // mbgl has no hook for this: `ResourceTransform` (the one request-time
+  // callback it does have) hands back a URL string and nothing else, so headers
+  // are simply not expressible through it. Each platform's HTTP source has to
+  // ask, so this is the same three-line change in each — appended LAST in the
+  // request builder so an embedder cannot clobber the conditional-GET headers
+  // mbgl sets for caching.
+  //
+  // Both files call `mbl_http_headers_for_url`, declared `extern "C"` locally
+  // rather than by including our header, so mbgl gains no include dependency on
+  // the embedder — only a link-time one, and only for the arms that use these
+  // sources. Android uses our own HTTP source and needs no patch; it reaches
+  // the same table through the JNI bridge.
+  //
+  // MUST COME AFTER windows-dns-os-resolve.patch: they touch the same curl file
+  // and this one is generated against a tree that already has it.
+  (
+    file: 'platform/default/src/mbgl/storage/http_file_source.cpp',
+    marker: 'MBL_EMBEDDER_HEADERS',
+    patch: 'patches/http-embedder-headers-curl.patch',
+  ),
+  (
+    file: 'platform/darwin/core/http_file_source.mm',
+    marker: 'MBL_EMBEDDER_HEADERS',
+    patch: 'patches/http-embedder-headers-darwin.patch',
+  ),
+  // Windows: a `file:///C:/x` URL leaves the path `/C:/x` once mbgl cuts off
+  // `file://`, and Windows can't open that, so every local PMTiles file, glyph
+  // and sprite fails with "path not found". Drops the slash before a drive
+  // letter (`#ifdef _WIN32`, a no-op elsewhere).
+  (
+    file: 'platform/default/src/mbgl/storage/local_file_source.cpp',
+    marker: 'MBL_WIN32_FILE_URL_DRIVE',
+    patch: 'patches/windows-file-url-drive-letter.patch',
+  ),
+  // A frame that throws stops its own map, not the process. renderFrame runs
+  // inside the render thread's RunLoop, so an exception from it (on Windows,
+  // vk::DeviceLostError from every Vulkan call once the Intel driver drops the
+  // device) reached std::terminate and the whole app died. The frame is now
+  // caught and logged as a render error, and that map draws nothing more. The
+  // teardown's waitIdle calls, inside noexcept destructors, no longer throw on
+  // a lost device either, so the stopped map can still be disposed. After the
+  // other patches: renderer_backend.cpp's context is the external-memory one's.
+  (
+    file: 'platform/default/src/mbgl/gfx/headless_frontend.cpp',
+    marker: 'MBL_RENDER_FAILURE_STOPS_MAP',
+    patch: 'patches/render-failure-stops-map.patch',
+  ),
+  // Vulkan: one VkInstance per process instead of one per map. Creating an
+  // instance initialises every installed GPU driver; on a hybrid laptop the
+  // NVIDIA one alone took ~440 ms for every map, though the maps render on the
+  // Intel GPU. The instance is reference-counted and destroyed with its last
+  // backend; each map keeps its own VkDevice, so a lost device still stops only
+  // its own map. Also what mbl_prewarm holds. AFTER the render-failure patch:
+  // destroyResources' context is that patch's.
+  (
+    file: 'src/mbgl/vulkan/renderer_backend.cpp',
+    marker: 'MBL_SHARED_VK_INSTANCE',
+    patch: 'patches/shared-vk-instance.patch',
+  ),
+];
+
+/// Applies [_submodulePatches] to the vendored mbgl-native submodule.
+///
+/// Idempotent: each patch is skipped when its marker string is already present
+/// (so re-builds and a dev's already-patched tree are no-ops). Fails loudly if a
+/// patch is missing or cannot be applied, so a source build never silently
+/// produces a core without the fix.
+///
+/// The marker skip has a consequence worth knowing before editing any patch:
+/// against an already-patched tree the edit is skipped, so the old change stays.
+/// Reset the submodule (`git -C third_party/maplibre-native checkout -- .`)
+/// before rebuilding, or the fix appears not to work.
 Future<void> _applySubmodulePatches(
   Uri packageRoot,
   Directory submodule,
   Logger logger,
 ) async {
-  const patches = [
-    (
-      file: 'platform/default/src/mbgl/storage/http_file_source.cpp',
-      marker: 'resolveHostViaOS',
-      patch: 'patches/windows-dns-os-resolve.patch',
-    ),
-    // Centre-anchored text is centred on its actual ink, not on Shaping::yOffset.
-    //
-    // mbgl positions text vertically from a hardcoded constant — `Shaping::yOffset
-    // = -17` (of ONE_EM = 24), whose own declaration says "The y offset *should*
-    // be part of the font metadata". It stands in for the font's baseline metrics,
-    // so any font whose real metrics differ renders centre-anchored text
-    // off-centre. maplibre-gl-js carries the identical constant
-    // (SHAPING_DEFAULT_OFFSET in src/symbol/shaping.ts), so this is upstream
-    // behaviour, not a native-tier divergence.
-    //
-    // It is most visible on line-placed labels, which should straddle the line but
-    // sit above it. Measured with Liberation Sans NLSFI at text-size 15: the ink
-    // spanned -9.80..+1.74 px across the line (4.0 px high) at every one of 24
-    // orientations; with this patch it spans -5.75..+5.73 px, centred to within
-    // 0.25 px. See carta-polaris/flutter-poc/lib/dev/line_anchor_probe.dart.
-    //
-    // The glyphs already carry what is needed: the quad builder places each at
-    // `y - metrics.top * scale` spanning `metrics.height * scale`, so align() can
-    // measure the shaped ink and centre that instead. Only centre anchors are
-    // touched — top/bottom anchors mean "align this edge" and were already right.
-    (
-      file: 'src/mbgl/text/shaping.cpp',
-      marker: 'MBL_TEXT_CENTRE_ON_INK',
-      patch: 'patches/text-centre-anchor-on-ink.patch',
-    ),
-    // Windows Vulkan zero-copy: enable the D3D11<->Vulkan external-memory extensions
-    // (and the instance Properties2 extension for the device-LUID query) so the
-    // Vulkan->D3D11 shared-texture present can import mbgl's rendered image. The added
-    // device extensions are enabled-if-available (never required for device selection),
-    // and the code is #ifdef _WIN32-guarded + only compiled under the Vulkan backend, so
-    // this is inert on the macOS (Metal) and Linux (GL) tiers.
-    (
-      file: 'src/mbgl/vulkan/renderer_backend.cpp',
-      marker: 'MBL_WIN32_EXTERNAL_MEMORY',
-      patch: 'patches/windows-vulkan-external-memory.patch',
-    ),
-    // Metal: make 3D custom-drawable geometry actually depth-test. mtl::Drawable
-    // deliberately skips setting its own depth/stencil state when is3D ("handled
-    // by the layer group", drawable.cpp:244) — but mtl::TileLayerGroup only
-    // computed features3d INSIDE `if (stencilTiles && !empty())`. A layer group
-    // with no stencil tiles (which is every CustomDrawableLayer) therefore left
-    // features3d false and set no depth state at all, so 3D geometry fell back to
-    // painter's order: models did not occlude behind fill-extrusion buildings and
-    // did not even self-occlude (a mesh's back faces painted over its front ones).
-    // The patch hoists the scan out of that guard; stencil3d stays gated on
-    // stencil tiles, so tiled layers are unaffected. Metal-only: the GL
-    // (drawable_gl.cpp:46) and Vulkan (drawable.cpp:274) drawables already honour
-    // is3D themselves, so Linux/Android/Windows never had this bug.
-    (
-      file: 'src/mbgl/mtl/tile_layer_group.cpp',
-      marker: 'MBL_CUSTOM_3D_DEPTH',
-      patch: 'patches/metal-custom-drawable-3d-depth.patch',
-    ),
-    // Directional lighting for custom geometry, across all four backends.
-    //
-    // mbgl's CustomGeometryShader is texture x tint with no normals, so 3D models
-    // render completely flat — the single biggest thing between a model and
-    // looking placed in the scene. This adds a NORMAL vertex attribute and a light
-    // vec4 to the drawable UBO, plus a half-lambert term in the shader.
-    //
-    // The light is in the drawable's own MODEL space rather than world space, so
-    // no normal matrix is needed and callers rotate the world light by the model's
-    // yaw — which is what keeps a turning model consistently lit. Alpha is left
-    // untouched so blended parts stay blended.
-    //
-    // Touches shader_defines, the shared UBO, all four backend shaders and their
-    // attribute tables, plus Interface::GeometryVertex and the attribute wiring.
-    // VERIFIED ON METAL ONLY; the GL, Vulkan and WebGPU edits are mechanical
-    // mirrors and unverified on hardware.
-    (
-      file: 'include/mbgl/shaders/custom_geometry_ubo.hpp',
-      marker: 'MBL_CUSTOM_GEOMETRY_LIGHTING',
-      patch: 'patches/custom-geometry-lighting.patch',
-    ),
-    // Metal: let custom-geometry textures honour REPEAT wrapping. The Metal
-    // CustomGeometryShader declares `constexpr sampler` INSIDE the shader, and a
-    // Metal constexpr sampler defaults to address::clamp_to_edge, so it ignores
-    // the wrap state mbgl sets on the Texture2D. The GL and Vulkan variants
-    // sample through a sampler2D whose wrap mbgl does control, so only Metal was
-    // affected. glTF defaults to REPEAT and real models tile (the Khronos
-    // BoxTextured sample spans u=[0,6], one unit per face), so clamping collapsed
-    // them to a single edge colour that reads as "the texture never bound".
-    // Switching to address::repeat is safe: UVs inside [0,1] never sample outside
-    // the texture, so clamp and repeat are indistinguishable for them.
-    //
-    // MUST COME AFTER the lighting patch, and is then normally a no-op: the
-    // lighting patch was generated from a working tree that already had this
-    // applied, so it carries this change (and this marker) with it. In the other
-    // order neither patch applies to a fresh tree and a source build fails —
-    // which it did, invisibly, on any machine whose submodule had been patched
-    // incrementally in the historical order. Kept as its own entry so the
-    // rationale above stays with the change, and so it still applies if the
-    // lighting patch is ever regenerated without it.
-    (
-      file: 'include/mbgl/shaders/mtl/custom_geometry.hpp',
-      marker: 'MBL_CUSTOM_GEOMETRY_REPEAT',
-      patch: 'patches/metal-custom-geometry-sampler-repeat.patch',
-    ),
-  ];
-  for (final p in patches) {
+  for (final p in _submodulePatches) {
     final target = File.fromUri(submodule.uri.resolve(p.file));
     if (target.existsSync() && target.readAsStringSync().contains(p.marker)) {
       continue; // already applied
@@ -417,7 +604,17 @@ Future<bool> _tryPrebuilt(
     final os = input.config.code.targetOS;
     final arch = input.config.code.targetArchitecture;
     final libName = os.dylibFileName(input.packageName);
-    final asset = '${os.name}-${arch.name}-$libName';
+    // (os, arch) alone does NOT identify an iOS binary. Device and Simulator are
+    // both ios+arm64 yet are genuinely different builds: src/CMakeLists.txt
+    // compiles maplibre_flutter_core_sim_stubs.mm into the Simulator only,
+    // because the Simulator's Metal stub omits MTLIOErrorDomain and
+    // MTLTensorDomain. Downloading one for the other links against symbols that
+    // are not there — and it would fail at RUN time, on whichever of the two a
+    // consumer happened not to build first.
+    final sdkSuffix = os == OS.iOS
+        ? '-${input.config.code.iOS.targetSdk == IOSSdk.iPhoneSimulator ? 'simulator' : 'device'}'
+        : '';
+    final asset = '${os.name}-${arch.name}$sdkSuffix-$libName';
     final url = Uri.parse(
       '$_releaseBaseUrl/maplibre_flutter_core-v$version/$asset',
     );

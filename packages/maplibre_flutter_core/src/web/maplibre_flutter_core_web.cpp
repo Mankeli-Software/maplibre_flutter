@@ -35,8 +35,23 @@
 #include <mbgl/map/map_observer.hpp>
 #include <mbgl/map/map_options.hpp>
 #include <mbgl/storage/resource_options.hpp>
+#include <mbgl/renderer/renderer.hpp>
+#include <mbgl/renderer/query.hpp>
+#include <mbgl/style/conversion.hpp>
+#include <mbgl/style/conversion/geojson.hpp>
+#include <mbgl/style/conversion/json.hpp>
+#include <mbgl/style/conversion/layer.hpp>
+#include <mbgl/style/conversion/source.hpp>
+#include <mbgl/style/image.hpp>
+#include <mbgl/style/layer.hpp>
+#include <mbgl/style/source.hpp>
+#include <mbgl/style/sources/geojson_source.hpp>
 #include <mbgl/style/style.hpp>
+#include <mbgl/style/transition_options.hpp>
 #include <mbgl/util/geo.hpp>
+#include <mbgl/util/geojson.hpp>
+#include <mapbox/geojson.hpp>
+#include <mapbox/geojson/rapidjson.hpp>
 #include <mbgl/util/run_loop.hpp>
 
 #include <GLES3/gl3.h>
@@ -72,6 +87,9 @@ class WebFrameObserver final : public mbgl::MapObserver {
 public:
     explicit WebFrameObserver(WebMap* map) : map_(map) {}
     void onDidFinishRenderingFrame(const RenderFrameStatus&) override;
+    // Loading a style REPLACES style-level state, so the document's own
+    // transition options would otherwise silently win over ours.
+    void onDidFinishLoadingStyle() override;
 
 private:
     WebMap* map_;
@@ -95,7 +113,24 @@ void ensureLoop() {
     }
 }
 
-mbgl::Size sizeFromCanvas(const val& canvas, mbgl::Size fallback) {
+// LOGICAL (CSS) size of the canvas, NOT its backing store.
+//
+// mbgl allocates its framebuffer as `Size * pixelRatio` (HeadlessFrontend), so
+// Size must be logical points — the same contract the five native tiers follow.
+// Reading canvas.width/height here gave it DEVICE pixels, which it then
+// multiplied by the ratio a second time: at DPR 2 the framebuffer was 4x the
+// canvas and present() blitted its bottom-left quadrant. Invisible at DPR 1,
+// where every term coincides — and DPR 1 is the only configuration this tier has
+// ever been run in (headless Edge on a Windows box).
+mbgl::Size cssSizeOf(const std::string& target, const val& canvas, mbgl::Size fallback) {
+    double cssW = 0;
+    double cssH = 0;
+    if (emscripten_get_element_css_size(target.c_str(), &cssW, &cssH) == EMSCRIPTEN_RESULT_SUCCESS &&
+        cssW >= 1.0 && cssH >= 1.0) {
+        return mbgl::Size{static_cast<uint32_t>(cssW), static_cast<uint32_t>(cssH)};
+    }
+    // No CSS box yet (detached canvas): fall back to the backing store converted
+    // back to logical points.
     const int w = canvas["width"].as<int>();
     const int h = canvas["height"].as<int>();
     return mbgl::Size{static_cast<uint32_t>(w > 0 ? w : static_cast<int>(fallback.width)),
@@ -125,7 +160,7 @@ public:
                canvas_.as_handle());
         mbgl::webgl::setCanvasSelector(target_);
 
-        size_ = sizeFromCanvas(canvas_, mbgl::Size{1, 1});
+        size_ = cssSizeOf(target_, canvas_, mbgl::Size{1, 1});
 
         if (continuous_) {
             // Continuous mode: mbgl renders partial frames immediately and refines
@@ -209,7 +244,7 @@ public:
         if (dLng > 180.0) dLng = 360.0 - dLng; // shortest way around the globe
         const double dLat = std::fabs(toLat_ - fromLat_);
         const double span = std::max(std::max(dLng, dLat), 1e-6);
-        const double cssWidth = size_.width / (pixelRatio_ > 0.0f ? pixelRatio_ : 1.0f);
+        const double cssWidth = size_.width; // size_ is already logical points
         // Zoom at which `span` degrees fits the viewport (whole world = 512px·2^z = 360°).
         const double fitZoom = std::log2(360.0 * cssWidth / (512.0 * span));
         peakZoom_ = fitZoom < 0.0 ? 0.0 : fitZoom;
@@ -268,11 +303,249 @@ public:
     void moveBy(double dx, double dy) {
         map_->moveBy(mbgl::ScreenCoordinate{dx, dy});
         dirty_ = true;
+        notifyCameraChanged();
     }
 
     void scaleBy(double scale, double anchorX, double anchorY) {
         map_->scaleBy(scale, mbgl::ScreenCoordinate{anchorX, anchorY});
         dirty_ = true;
+        notifyCameraChanged();
+    }
+
+    // Same bodies as the native shim's mbl_map_rotate_by / mbl_map_pitch_by, and
+    // for the same reasons: mbgl's own Map::rotateBy computes
+    // sqrt(pow(2, x) + pow(2, y)) instead of x^2 + y^2, and Map::pitchBy
+    // SUBTRACTS its argument. Never pair .withCenter() with .withAnchor() —
+    // transform.cpp discards the anchor when a centre is present.
+    //
+    // Anchors are logical (CSS) points, top-left origin, unflipped.
+    void rotateBy(double degrees, double anchorX, double anchorY) {
+        if (!std::isfinite(degrees) || !std::isfinite(anchorX) || !std::isfinite(anchorY)) {
+            return;
+        }
+        const auto cam = map_->getCameraOptions();
+        // Minus: bearing is the compass direction that is up, so turning the
+        // content clockwise lowers it.
+        map_->jumpTo(mbgl::CameraOptions()
+                         .withBearing(cam.bearing.value_or(0.0) - degrees)
+                         .withAnchor(mbgl::ScreenCoordinate{anchorX, anchorY}));
+        dirty_ = true;
+        notifyCameraChanged();
+    }
+
+    void pitchBy(double degrees) {
+        if (!std::isfinite(degrees)) {
+            return;
+        }
+        const auto cam = map_->getCameraOptions();
+        map_->jumpTo(mbgl::CameraOptions().withPitch(cam.pitch.value_or(0.0) + degrees));
+        dirty_ = true;
+        notifyCameraChanged();
+    }
+
+
+    // --- Projection ---------------------------------------------------------
+    //
+    // Far simpler than the native shim: on web the Map, the HeadlessFrontend and
+    // the RunLoop all live on the browser main thread and every embind call
+    // arrives on it, so there is no posted command, no transform-snapshot ring
+    // and no generation bookkeeping — the live transform IS the presented one.
+    // `generation` is therefore accepted and ignored, so the Dart tier can share
+    // its projector code with the native tiers unchanged.
+    //
+    // Y-AXIS, and it is the opposite of the anchor rule two functions up:
+    // TransformState::latLngToScreenCoordinate returns a BOTTOM-LEFT-origin y,
+    // while Flutter's widget box (and MapLibreMapProjector's contract) is
+    // top-left. Flip on the way out of project and on the way into unproject.
+    // The flip is symmetric, so a project-then-unproject round trip CANNOT
+    // detect getting it wrong — test against absolute directions.
+    val projectBatch(val latLngs) {
+        const auto state = map_->getTransfromState();
+        const unsigned length = latLngs["length"].as<unsigned>();
+        const double height = static_cast<double>(size_.height);
+        val out = val::array();
+        for (unsigned i = 0; i + 1 < length; i += 2) {
+            double lat = latLngs[i].as<double>();
+            double lng = latLngs[i + 1].as<double>();
+            if (!std::isfinite(lat) || !std::isfinite(lng)) {
+                out.call<void>("push", val(0.0));
+                out.call<void>("push", val(0.0));
+                out.call<void>("push", val(0));
+                continue;
+            }
+            lat = std::clamp(lat, -90.0, 90.0);
+            mbgl::vec4 clip;
+            const auto sc = state.latLngToScreenCoordinate(mbgl::LatLng{lat, lng}, clip);
+            out.call<void>("push", val(sc.x));
+            out.call<void>("push", val(height - sc.y));
+            // w > 0 means in front of the camera. mbgl MIRRORS points behind a
+            // pitched camera across the horizon, so they land at plausible finite
+            // coordinates — the flag is the only thing that distinguishes them.
+            out.call<void>("push", val(clip[3] > 0.0 ? 1 : 0));
+        }
+        return out;
+    }
+
+    val unproject(double x, double y) {
+        const auto state = map_->getTransfromState();
+        const double height = static_cast<double>(size_.height);
+        const auto ll = state.screenCoordinateToLatLng(
+            mbgl::ScreenCoordinate{x, height - y});
+        val o = val::object();
+        o.set("lat", ll.latitude());
+        o.set("lng", ll.longitude());
+        return o;
+    }
+
+    // --- Camera notifications -------------------------------------------------
+    //
+    // No C ABI counterpart: the native tiers get this from their controllers
+    // calling notifyCameraChanged() at each choke point, but web's camera moves
+    // happen inside this module (including its own C++ gesture handlers), so the
+    // notification has to originate here or a glued overlay never reprojects.
+    void onCameraChanged(val cb) { cameraCb_ = cb; }
+
+    // --- Style sources, layers, images ---------------------------------------
+    //
+    // Parsed and applied inline. The native shim splits parse-here/apply-there
+    // only because its map lives on another thread.
+    std::string addSourceJson(const std::string& id, const std::string& json) {
+        mbgl::style::conversion::Error error;
+        auto source = mbgl::style::conversion::convertJSON<
+            std::unique_ptr<mbgl::style::Source>>(json, error, id);
+        if (!source) {
+            return error.message;
+        }
+        try {
+            map_->getStyle().addSource(std::move(*source));
+        } catch (const std::exception& e) {
+            return std::string(e.what());
+        }
+        dirty_ = true;
+        return {};
+    }
+
+    std::string addLayerJson(const std::string& json, const std::string& beforeId) {
+        mbgl::style::conversion::Error error;
+        auto layer = mbgl::style::conversion::convertJSON<
+            std::unique_ptr<mbgl::style::Layer>>(json, error);
+        if (!layer) {
+            return error.message;
+        }
+        try {
+            if (beforeId.empty()) {
+                map_->getStyle().addLayer(std::move(*layer));
+            } else {
+                map_->getStyle().addLayer(std::move(*layer), beforeId);
+            }
+        } catch (const std::exception& e) {
+            return std::string(e.what());
+        }
+        dirty_ = true;
+        return {};
+    }
+
+    std::string setGeoJsonData(const std::string& sourceId, const std::string& geoJson) {
+        mbgl::style::conversion::Error error;
+        auto data = mbgl::style::conversion::convertJSON<mbgl::GeoJSON>(geoJson, error);
+        if (!data) {
+            return error.message;
+        }
+        auto* src = map_->getStyle().getSource(sourceId);
+        if (src == nullptr) {
+            return "no such source: " + sourceId;
+        }
+        auto* geo = src->as<mbgl::style::GeoJSONSource>();
+        if (geo == nullptr) {
+            return "source is not geojson: " + sourceId;
+        }
+        geo->setGeoJSON(*data);
+        dirty_ = true;
+        return {};
+    }
+
+    void removeLayer(const std::string& id) {
+        map_->getStyle().removeLayer(id);
+        dirty_ = true;
+    }
+
+    void removeSource(const std::string& id) {
+        map_->getStyle().removeSource(id);
+        dirty_ = true;
+    }
+
+    // `rgba` is a JS Uint8Array of premultiplied RGBA, width*height*4 bytes.
+    void addImage(const std::string& id,
+                  val rgba,
+                  uint32_t width,
+                  uint32_t height,
+                  double pixelRatio,
+                  bool sdf) {
+        if (width == 0 || height == 0) {
+            return;
+        }
+        const size_t bytes = static_cast<size_t>(width) * height * 4;
+        const std::vector<uint8_t> pixels =
+            emscripten::convertJSArrayToNumberVector<uint8_t>(rgba);
+        if (pixels.size() < bytes) {
+            return;
+        }
+        mbgl::PremultipliedImage img({width, height});
+        std::memcpy(img.data.get(), pixels.data(), bytes);
+        map_->getStyle().addImage(std::make_unique<mbgl::style::Image>(
+            id, std::move(img), static_cast<float>(pixelRatio), sdf));
+        dirty_ = true;
+    }
+
+    void removeImage(const std::string& id) {
+        map_->getStyle().removeImage(id);
+        dirty_ = true;
+    }
+
+    // durationMs / delayMs < 0 mean "leave the style's own value".
+    void setTransitionOptions(int durationMs, int delayMs, bool placementTransitions) {
+        transitionSet_ = true;
+        transitionDurationMs_ = durationMs;
+        transitionDelayMs_ = delayMs;
+        placementTransitions_ = placementTransitions;
+        applyTransitionOptions();
+        dirty_ = true;
+    }
+
+    // The query box is TOP-LEFT origin and is NOT flipped — unlike projection,
+    // which is. mbgl's two entry points genuinely disagree; established by test
+    // on the native side, mirrored here deliberately.
+    std::string queryRenderedFeatures(double minX,
+                                      double minY,
+                                      double maxX,
+                                      double maxY,
+                                      val layerIds) {
+        auto* renderer = frontend_ ? frontend_->getRenderer() : nullptr;
+        if (renderer == nullptr) {
+            return {};
+        }
+        std::optional<std::vector<std::string>> layers;
+        if (!layerIds.isUndefined() && !layerIds.isNull()) {
+            const unsigned n = layerIds["length"].as<unsigned>();
+            if (n > 0) {
+                std::vector<std::string> ids;
+                ids.reserve(n);
+                for (unsigned i = 0; i < n; ++i) {
+                    ids.push_back(layerIds[i].as<std::string>());
+                }
+                layers = std::move(ids);
+            }
+        }
+        try {
+            const mbgl::ScreenBox box{{minX, minY}, {maxX, maxY}};
+            const auto features =
+                renderer->queryRenderedFeatures(box, mbgl::RenderedQueryOptions(layers));
+            const mapbox::feature::feature_collection<double> collection(features.begin(),
+                                                                        features.end());
+            return mapbox::geojson::stringify(mbgl::GeoJSON{collection});
+        } catch (const std::exception&) {
+            return {};
+        }
     }
 
     void onReady(val cb) {
@@ -385,14 +658,19 @@ private:
         // Sync the canvas backing store to the render size here — immediately before
         // the blit — so the clear it triggers and the blit happen in one turn (no
         // resize white blink; see resize()). Guarded so we only touch it on a change.
-        if (canvasW_ != size_.width || canvasH_ != size_.height) {
-            canvas_.set("width", static_cast<int>(size_.width));
-            canvas_.set("height", static_cast<int>(size_.height));
-            canvasW_ = size_.width;
-            canvasH_ = size_.height;
+        // size_ is LOGICAL; the framebuffer and the canvas backing store are
+        // both DEVICE pixels, so scale by the ratio here — this is the one place
+        // that conversion belongs.
+        const auto deviceW = static_cast<uint32_t>(size_.width * pixelRatio_);
+        const auto deviceH = static_cast<uint32_t>(size_.height * pixelRatio_);
+        if (canvasW_ != deviceW || canvasH_ != deviceH) {
+            canvas_.set("width", static_cast<int>(deviceW));
+            canvas_.set("height", static_cast<int>(deviceH));
+            canvasW_ = deviceW;
+            canvasH_ = deviceH;
         }
-        const auto w = static_cast<GLint>(size_.width);
-        const auto h = static_cast<GLint>(size_.height);
+        const auto w = static_cast<GLint>(deviceW);
+        const auto h = static_cast<GLint>(deviceH);
         glBindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(srcFbo));
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
         glBlitFramebuffer(0, 0, w, h, 0, 0, w, h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
@@ -411,6 +689,32 @@ private:
 
     // Auto-size the render surface to the canvas's CSS size (× DPR) so the map is
     // crisp and correctly proportioned, following layout/resize without a Dart hop.
+public:
+    // Re-applied after every style load: loading a style REPLACES style-level
+    // state, so the document's own transition options would otherwise win.
+    void applyTransitionOptions() {
+        if (!transitionSet_) {
+            return;
+        }
+        std::optional<mbgl::Duration> duration;
+        std::optional<mbgl::Duration> delay;
+        if (transitionDurationMs_ >= 0) {
+            duration = mbgl::Milliseconds(transitionDurationMs_);
+        }
+        if (transitionDelayMs_ >= 0) {
+            delay = mbgl::Milliseconds(transitionDelayMs_);
+        }
+        map_->getStyle().setTransitionOptions(
+            mbgl::style::TransitionOptions(duration, delay, placementTransitions_));
+    }
+
+    void notifyCameraChanged() {
+        if (!cameraCb_.isUndefined() && !cameraCb_.isNull()) {
+            cameraCb_();
+        }
+    }
+
+private:
     void syncSize() {
         // Once the Dart ResizeObserver has driven a resize (resizeSync), it owns sizing
         // — it's timely (fires before paint) whereas this per-tick poll is a frame late
@@ -426,8 +730,9 @@ private:
         if (cssW < 1.0 || cssH < 1.0) {
             return;
         }
-        const auto w = static_cast<uint32_t>(cssW * pixelRatio_);
-        const auto h = static_cast<uint32_t>(cssH * pixelRatio_);
+        // CSS size straight through: size_ is logical points (see cssSizeOf).
+        const auto w = static_cast<uint32_t>(cssW);
+        const auto h = static_cast<uint32_t>(cssH);
         if (w == size_.width && h == size_.height) {
             return;
         }
@@ -484,7 +789,7 @@ private:
         inertiaVx_ *= decay;
         inertiaVy_ *= decay;
         dirty_ = true;
-        if (std::hypot(inertiaVx_, inertiaVy_) < kInertiaMinSpeed * pixelRatio_) {
+        if (std::hypot(inertiaVx_, inertiaVy_) < kInertiaMinSpeed) {
             inertia_ = false;
         }
     }
@@ -501,18 +806,43 @@ private:
         m->dragVx_ = 0;
         m->dragVy_ = 0;
         m->lastMoveMs_ = emscripten_get_now();
+        // button 2 is the secondary button; ctrlKey + primary is the mac idiom.
+        m->rotateDragging_ = (e->button == 2) || (e->button == 0 && e->ctrlKey);
+        if (m->rotateDragging_) {
+            m->dragging_ = false; // rotate-drag must not also pan
+        }
         return EM_TRUE;
     }
     static EM_BOOL onMouseMove(int, const EmscriptenMouseEvent* e, void* ud) {
         auto* m = static_cast<WebMap*>(ud);
+        if (m->rotateDragging_) {
+            // Secondary button or ctrl+primary: horizontal turns, vertical tilts
+            // (gl-js's DragRotateHandler). A mouse can neither twist nor shove,
+            // so without this rotation is unreachable with one.
+            const double dx = static_cast<double>(e->targetX - m->lastX_);
+            const double dy = static_cast<double>(e->targetY - m->lastY_);
+            m->lastX_ = e->targetX;
+            m->lastY_ = e->targetY;
+            if (dx != 0.0) {
+                m->rotateBy(dx * kDragRotateDegreesPerPixel,
+                            static_cast<double>(e->targetX),
+                            static_cast<double>(e->targetY));
+            }
+            if (dy != 0.0) {
+                m->pitchBy(-dy * kDragPitchDegreesPerPixel);
+            }
+            return EM_TRUE;
+        }
         if (!m->dragging_) {
             return EM_FALSE;
         }
-        const double dx = (e->targetX - m->lastX_) * m->pixelRatio_;
-        const double dy = (e->targetY - m->lastY_) * m->pixelRatio_;
+        // No pixelRatio scaling: mbgl's screen space is logical points now, and
+        // targetX/Y are CSS pixels, so the two already agree.
+        const double dx = static_cast<double>(e->targetX - m->lastX_);
+        const double dy = static_cast<double>(e->targetY - m->lastY_);
         m->lastX_ = e->targetX;
         m->lastY_ = e->targetY;
-        // Track a smoothed drag velocity (device px/s) for the release fling.
+        // Track a smoothed drag velocity (logical px/s) for the release fling.
         const double now = emscripten_get_now();
         const double dt = (now - m->lastMoveMs_) / 1000.0;
         m->lastMoveMs_ = now;
@@ -527,12 +857,16 @@ private:
     }
     static EM_BOOL onMouseUp(int, const EmscriptenMouseEvent*, void* ud) {
         auto* m = static_cast<WebMap*>(ud);
+        if (m->rotateDragging_) {
+            m->rotateDragging_ = false;
+            return EM_TRUE; // a rotate-drag never flings
+        }
         m->dragging_ = false;
         // Fling only if released while still moving (not after a pause) and fast
-        // enough — mirrors the desktop Dart thresholds (scaled to device px).
+        // enough — mirrors the desktop Dart thresholds, which are in logical px.
         const double sinceMove = emscripten_get_now() - m->lastMoveMs_;
         const double speed = std::hypot(m->dragVx_, m->dragVy_);
-        if (sinceMove < 100.0 && speed >= kInertiaStartSpeed * m->pixelRatio_) {
+        if (sinceMove < 100.0 && speed >= kInertiaStartSpeed) {
             m->inertia_ = true;
             m->inertiaVx_ = m->dragVx_;
             m->inertiaVy_ = m->dragVy_;
@@ -545,14 +879,20 @@ private:
         auto* m = static_cast<WebMap*>(ud);
         const double factor = std::pow(2.0, -e->deltaY / 120.0 * 0.5);
         m->map_->scaleBy(factor,
-                         mbgl::ScreenCoordinate{e->mouse.targetX * m->pixelRatio_,
-                                                e->mouse.targetY * m->pixelRatio_});
+                         mbgl::ScreenCoordinate{static_cast<double>(e->mouse.targetX),
+                                                static_cast<double>(e->mouse.targetY)});
         m->dirty_ = true;
         return EM_TRUE;
     }
 
     val canvas_;
     std::string target_;
+    bool rotateDragging_ = false;
+    val cameraCb_ = val::undefined();
+    bool transitionSet_ = false;
+    int transitionDurationMs_ = -1;
+    int transitionDelayMs_ = -1;
+    bool placementTransitions_ = true;
     float pixelRatio_ = 1.0f;
     mbgl::Size size_{1, 1};
     // Backing-store size currently applied to the canvas (synced lazily in present()
@@ -584,6 +924,10 @@ private:
     static constexpr double kInertiaTau = 0.3;
     static constexpr double kInertiaMinSpeed = 16;    // stop the fling below this
     static constexpr double kInertiaStartSpeed = 120; // min release speed to fling
+    // Mouse drag-rotate sensitivity, matching the Dart desktop tier so the two
+    // feel the same. Tune together during the native-feel A/B.
+    static constexpr double kDragRotateDegreesPerPixel = 0.8;
+    static constexpr double kDragPitchDegreesPerPixel = 0.5;
     bool inertia_ = false;
     double inertiaVx_ = 0, inertiaVy_ = 0; // device px/s
     double dragVx_ = 0, dragVy_ = 0;       // smoothed drag velocity (device px/s)
@@ -601,6 +945,12 @@ private:
     bool useDip_ = false;
     double peakZoom_ = 0;
 };
+
+void WebFrameObserver::onDidFinishLoadingStyle() {
+    if (map_ != nullptr) {
+        map_->applyTransitionOptions();
+    }
+}
 
 void WebFrameObserver::onDidFinishRenderingFrame(const mbgl::MapObserver::RenderFrameStatus&) {
     map_->onFrameRendered();
@@ -658,6 +1008,20 @@ EMSCRIPTEN_BINDINGS(maplibre_flutter_core) {
         .function("resizeSync", &WebMap::resizeSync)
         .function("moveBy", &WebMap::moveBy)
         .function("scaleBy", &WebMap::scaleBy)
+        .function("rotateBy", &WebMap::rotateBy)
+        .function("pitchBy", &WebMap::pitchBy)
+        .function("projectBatch", &WebMap::projectBatch)
+        .function("unproject", &WebMap::unproject)
+        .function("onCameraChanged", &WebMap::onCameraChanged)
+        .function("addSourceJson", &WebMap::addSourceJson)
+        .function("addLayerJson", &WebMap::addLayerJson)
+        .function("setGeoJsonData", &WebMap::setGeoJsonData)
+        .function("removeLayer", &WebMap::removeLayer)
+        .function("removeSource", &WebMap::removeSource)
+        .function("addImage", &WebMap::addImage)
+        .function("removeImage", &WebMap::removeImage)
+        .function("setTransitionOptions", &WebMap::setTransitionOptions)
+        .function("queryRenderedFeatures", &WebMap::queryRenderedFeatures)
         .function("animateTo", &WebMap::animateTo)
         .function("onReady", &WebMap::onReady)
         .function("destroy", &WebMap::destroy);

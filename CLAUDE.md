@@ -49,25 +49,82 @@ Opt-in renderer packages (§3), all working: `maplibre_flutter_android_sdk` (jni
 
 ### What is not done
 
-- **Feature parity beyond macOS.** Widget markers, engine layers/sources, `queryRenderedFeatures`
-  and the typed style API are *written* on all five native tiers but have only been *run* on
-  macOS. Web has none of them. → `docs/cross-platform-continuation.md`.
-- **3D `.glb` models are Metal-only.** GL/Vulkan/WebGPU shader-patch edits exist but are
-  unverified code, not working code.
-- **Web WASM productionization** — artifact bundling, COOP/COEP serve config, single-thread
-  fallback, a CI emscripten job — before web is publish-ready. → `docs/experimental-web-core-wasm.md`.
-- **CI is `workflow_dispatch`-only** pending a cost review, so the codegen regen-diff checks
-  (ffigen, typed style API) never actually run. Uncommenting those triggers is the single
-  highest-value CI action available.
-- **Native-feel A/B** (gesture inertia/fling) against the SDKs before tagging anything stable.
+- **Running the four unrun tiers.** As of 2026-07-31 all five `mbgl-core` tiers implement every
+  capability macOS does — markers, engine layers, queries, the typed style API, 3D models,
+  rotate/tilt. macOS and **iOS** (Apple-Silicon Simulator, 5/5 integration tests incl. pixel and
+  absolute-direction assertions) have been run; **Android, Windows and Linux have not**. They are
+  covered by a 120-assertion controller conformance suite, and by per-platform compile-gate CI jobs
+  that are WRITTEN BUT NOT AUTO-TRIGGERED (see the CI item below) — neither of which is the same as
+  working. → `docs/cross-platform-continuation.md`.
+- **3D models: three of four backends verified.** macOS and iOS on Metal (hardware/Simulator), GL
+  under Mesa llvmpipe and Vulkan under Mesa lavapipe, both in
+  `packages/maplibre_flutter_core/docker` — all passing the full model_harness including the
+  four-face rotation sweep. Unrun: the Windows D3D11 present path and the Android GL ES arm, both
+  genuinely platform-bound.
+- **Web is the real gap.** Neither web tier implements projector / camera-tick / style-layers, so
+  no markers, no engine layers, no typed style API there. The WASM shim's Size/DPR bug is fixed and
+  a `web-wasm` CI job exists to compile the Emscripten module — but CI is dispatch-only, so it has
+  not run, and none of that C++ has been compiled anywhere.
+  → `docs/experimental-web-core-wasm.md`.
+- **CI is `workflow_dispatch`-only** pending a cost review, so nothing runs automatically. The
+  consequences are real and worth restating: the ffigen and typed-style-API regen-diff checks never
+  fire, so committed codegen can drift silently; and the iOS/Android/Linux/Windows compile gates
+  and the `web-wasm` Emscripten job never run, leaving `dart analyze` as the only automated check
+  over four platforms' native code. All the jobs are written — run them by hand from the Actions
+  tab after a core bump or a native change. Uncommenting the triggers in `.github/workflows/ci.yml`
+  remains the single highest-value CI action available.
+- **Native-feel A/B** (inertia/fling, and now the rotate deadzone + shove and drag sensitivities)
+  against the SDKs before tagging anything stable. Rotate INERTIA is deliberately not implemented:
+  it needs `TickerProviderStateMixin`, and the single-ticker constraint in the gesture state is
+  load-bearing.
 - **Upstream PRs not opened** for the text-centring patch we carry
   (`patches/text-centre-anchor-on-ink.patch`). It fixes a real MapLibre defect — centre-anchored
   text is centred on a hardcoded baseline constant, not on font metrics — that affects the web
   engine identically. Needs an issue + PR on `maplibre-native` and a PR on `maplibre-gl-js`
   (mirror written, untested).
   → `docs/upstream-text-centring/`.
-- Known failing test: `"pinch zoom freezes its anchor…"` in `maplibre_map_test.dart` — fails on
-  `main` too, pre-existing, unrelated to recent work.
+- **Upstream PR not opened** for the Simulator stencil patch we carry
+  (`patches/metal-simulator-stencil-attachment.patch`). mbgl's offscreen Metal renderable never
+  attaches the stencil buffer under `TARGET_OS_SIMULATOR`, so every stencil test passes and tile
+  clipping masks stop clipping — silently, with no Metal validation error. Affects every consumer
+  rendering offscreen Metal on the Simulator. Needs an issue + PR on `maplibre-native`; no gl-js
+  mirror (Metal-specific). The one gap in the submission is a committed test — the defect cannot
+  execute on macOS, so only a forced reproduction proves it.
+  → `docs/upstream-simulator-stencil/`.
+- **Upstream PR not opened** for the offline URL-template patch we carry
+  (`patches/offline-url-template-regex.patch`), and this is the highest-severity of the three: mbgl
+  builds a `std::regex` out of a `TileServerOptions` URL template without escaping it, so an
+  unescaped `{` in the template is a quantifier rather than a brace. MapLibre's own glyphs and
+  sprites templates have one, and `MapLibreConfiguration` is the DEFAULT — so
+  `createOfflineRegion` + `setOfflineRegionDownloadState(Active)` abort the process for every
+  consumer who has not overridden the tile server, the Android and iOS SDKs included. Needs an
+  issue + PR on `maplibre-native`; no gl-js mirror (gl-js has no offline path). **Unlike the other
+  two, this one ships with its committed test** — `offline_url_probe`, ctest label `hermetic` —
+  which is the artifact to attach. A second, independent PR is owed for
+  `patches/offline-download-null-guards.patch`: two more aborts on the same thread, found by
+  asking what else there is unchecked — a null `Response::data` dereferenced for a no-content
+  style response, and `tileset.tiles[0]` read with `operator[]` on a possibly-empty vector.
+  → `docs/upstream-offline-url-regex/`.
+- **Upstream PR not opened** for the embedder-header patches
+  (`patches/http-embedder-headers-{curl,darwin}.patch`). They add one hook to each platform HTTP
+  source so an embedder can attach request headers — the only way to authenticate to a provider
+  that wants `Authorization` rather than a query key, which mbgl cannot express today because
+  `ResourceTransform` hands back a URL and nothing else. Weaker upstream case than the other
+  three (it is a feature, not a defect) and it would need reshaping — upstream would want a
+  first-class `setRequestHeaders` on `ResourceOptions` rather than an `extern "C"` the embedder
+  defines. Worth proposing as an issue first.
+- **Globe: FOLLOW upstream [maplibre-native#4533](https://github.com/maplibre/maplibre-native/pull/4533),
+  do not port it.** mbgl-core has no globe (a globe style renders Mercator); #4533 ports gl-js's
+  globe into the core on all four backends, behind `MLN_WITH_GLOBE`. Open, CI green, no approving
+  review as of 2026-10-24. Check its status when picking work up; when it merges, bump the core and
+  do our side — patches re-applied, a projection-aware projector, horizon occlusion for markers,
+  gesture re-check. gl-js's own implementation is readable in
+  `maplibre_flutter_web_gljs/third_party/maplibre-gl-js/src/geo/projection/`.
+  → `docs/decision-log.md` (2026-10-24).
+- ~~Known failing test: `"pinch zoom freezes its anchor…"`~~ — FIXED 2026-07-31, and it was never
+  a stale test: two anchor fixes had collided and left a live touch bug where a two-finger pinch
+  anchored on whichever finger moved last. `melos run test` had been red because of it, and
+  `failFast` was cancelling three other packages behind it.
 
 ---
 
@@ -268,6 +325,12 @@ Bridge with abstract class + factory, each platform file importing only its own 
 **Keep a Dart-side field reference to every callback you register** (not just a local) or the GC
 can collect the proxy and silently break callbacks. Clear it on dispose.
 
+**In the core, every `NativeCallable` goes through `_Callbacks`**: `_Callbacks.track(…)` before
+its pointer reaches any `mbl_` call, `_Callbacks.close(…)` instead of `.close()`. That registers
+it in the isolate's native session, which a `NativeFinalizer` closes at isolate shutdown, and the
+shim refuses calls into anything unregistered or from a closed session. A bare `NativeCallable`
+still works but is unprotected, and segfaults the app on the first callback after a hot restart.
+
 ---
 
 ## 6. Tooling & commands
@@ -405,6 +468,53 @@ into `maplibre_flutter_core.dll`, so there are no runtime DLLs to bundle.
   this file rather than trusting it. (Exceptions: the melos and `objective_c` pins in §6, which
   exist for a documented reason.)
 
+### API naming policy
+
+**Settled 2026-08-01.** Rationale in `docs/decision-log.md`; per-row citations in
+`docs/api-parity-binding-spec.md`. **Copy upstream naming and shape; do not invent our own.**
+Where the three canonical APIs disagree, the winner is fixed here so it is not re-litigated
+feature by feature — that is how a binding ends up with `getPosition` next to `setGeoJsonData`
+next to `addPoints`, three vocabularies in one class.
+
+| Surface | Vocabulary to copy |
+| --- | --- |
+| Style / source / layer / image / camera **verbs** | **maplibre-gl-js.** `jumpTo`/`easeTo`/`flyTo`/`fitBounds`/`panBy`/`zoomTo`/`rotateTo`/`resetNorth`/`stop`; `addSource`/`addLayer`/`moveLayer`/`getLayersOrder`; `setPaintProperty`/`setLayoutProperty`/`setFilter`/`setLayerZoomRange`; `setData`; `queryRenderedFeatures`/`querySourceFeatures`/`setFeatureState`; `addImage`/`hasImage`/`listImages`; `setMinZoom`/`setMaxZoom`/`setMinPitch`/`setMaxPitch`/`setMaxBounds`. It is the only upstream whose vocabulary is style-spec-adjacent and complete. |
+| Coordinate and camera **nouns** | **mbgl / Android.** `LatLng`, `LatLngBounds(southwest:, northeast:)`, `center`, `zoom`, `bearing`, `pitch`, `anchor`. **Never `LngLat`/`LngLatBounds`** — our point type is `LatLng(lat, lng)` and axis order is the #1 bug class (§11). `anchor` beats gl-js's `around` because mbgl (`camera.hpp`) and every line of our shim already say anchor. `bearing` not `direction`/`heading`; `pitch` not `tilt`; `zoom` not `zoomLevel`. |
+| Gesture enable/disable **toggles** | **Android SDK `UiSettings`.** `rotateGesturesEnabled`, `tiltGesturesEnabled` (both already shipped), plus `scrollGesturesEnabled`, `zoomGesturesEnabled`, `doubleTapZoomEnabled`, `quickZoomEnabled`. gl-js's names are DOM-input-flavoured — `scrollZoom`, `boxZoom`, `dragRotate` mean nothing on a phone — and `google_maps_flutter` and `maplibre_gl` have both converged on `…GesturesEnabled`. **Where Android's toggle is coarser than the gestures we actually recognise, split it with the same `…Enabled` suffix; never mix in a gl-js handler name.** |
+| What gl-js has **no vocabulary for** | **Apple SDK shapes.** Offline (`MLNOfflineStorage` / `MLNOfflinePack` / `MLNTilePyramidOfflineRegion`), snapshotter (`MLNMapSnapshotter` / `MLNMapSnapshotOptions`), location (`MLNUserLocation` / `MLNLocationManager` / `MLNUserTrackingMode`), tile-server & auth (`MLNSettings` / `MLNTileServerOptions` — a static configure-before-first-map surface, because mbgl caches file sources by `(type, ResourceOptions)` so per-map keys would mint a second cache DB), camera-change reason (`MLNCameraChangeReason`, a bitmask). |
+| Boundary **value types** | **Flutter's own.** `Duration` (never ms ints), `Color` (never CSS strings), `Rect`, `Offset`, `EdgeInsets` (never a bespoke `PaddingOptions`), `Alignment`, `Curve` (a `Cubic` maps 1:1 onto mbgl's `UnitBezier`), `Size` + `devicePixelRatio`. Sizes are **logical points** everywhere, never CSS or device pixels. |
+
+**Three deliberate adaptations** — Flutter idiom beats upstream mechanism, and each is a choice,
+not an accident:
+
+1. gl-js `map.on('move', …)` → **`Listenable onCameraChanged`**, so it drops into
+   `ListenableBuilder`/`Flow(repaint:)`. A `Stream` would force a rebuild per camera tick at
+   60–120 Hz. It is *not* a substitute for the discrete signals: `onCameraMoveStart` /
+   `onCameraMoveEnd` carry the reason separately.
+2. gl-js `map.on('error', …)` → **`Stream<MapLibreError>`** over a `sealed class MapLibreError`,
+   so failures are exhaustively switchable instead of string-keyed.
+3. gl-js's nine `anchor` **strings** (`'bottom-left'`, …) → Flutter **`Alignment`**. Note the word
+   is overloaded and both senses are kept: a marker's `Alignment` **anchor**, and the camera's
+   pixel **anchor** (gl-js `around`).
+
+**Deliberate divergences, each with a reason:** `LatLngBounds` over gl-js `LngLatBounds` (above);
+`apexZoom` for gl-js `flyTo({minZoom})`, because `minZoom` already means a hard constraint in the
+same namespace; Apple's persistent-vs-transient padding **split** carrying gl-js's word `padding`;
+declarative widget props with no public `controller.setStyle` (§3).
+
+**Renames.** Each is cheap now and breaking after 1.0, so each lands with a `@Deprecated` alias
+for one release. **Do not add new API under a left-hand name.** DONE ones are listed so the
+deprecated aliases are recognisable as scheduled removals rather than live API:
+
+| Today | Becomes | Stage |
+| --- | --- | --- |
+| ~~`camera.move(MapCamera, {Duration?})`~~ | `camera.jumpTo` / `easeTo` / `flyTo` — DONE, `move` is deprecated | 3 |
+| ~~`camera.getPosition()`~~ | `camera.getCamera()` — DONE, matches the platform interface and `MLNMapCamera` | 3 |
+| ~~`controller.layers`~~ | `controller.style` — DONE; it owns sources, images and transitions | 5 |
+| ~~`layers.setGeoJsonData(id, json)`~~ | `style.setSourceData(id, data)` / `style.getSource(id).setData(…)` — DONE | 5 |
+| ~~`layers.addPoints` / `setPoints` / `removePoints`~~ | `style.addCircleLayersFromPoints` (returns a `MapLibrePointLayers` owning its generated ids) / `setPointsData` / `removeCircleLayersFromPoints` — DONE. It is a macro over one source and up to three layers, not spec API | 5 |
+| `MapLibreQueriedFeature` | `QueriedFeature` (gl-js `MapGeoJSONFeature`) over a sealed `GeoJsonFeature` | 1, 6 |
+
 ---
 
 ## 10. Key references
@@ -427,6 +537,9 @@ into `maplibre_flutter_core.dll`, so there are no runtime DLLs to bundle.
 | `FEATURE_MATRIX.md` | Per-feature × per-platform parity backlog. |
 | `docs/building-from-source.md` | How consumers build the engine today, and why prebuilts aren't live yet. |
 | `docs/upstream-text-centring/` | An upstream MapLibre defect we patch: centre-anchored text is not centred. Evidence images, measurements, and the **TODO to open the upstream PRs**. |
+| `docs/upstream-simulator-stencil/` | An upstream MapLibre defect we patch: the offscreen Metal renderable never attaches the stencil buffer on the iOS Simulator, so tile clipping masks stop clipping. Evidence images, measurements, and the **TODO to open the upstream PR**. |
+| `docs/upstream-offline-url-regex/` | An upstream MapLibre defect we patch: offline downloads abort the process under the DEFAULT tile server options, because a URL template is used unescaped as a regex. The committed reproduction, and the **TODO to open the upstream PR**. |
+| `docs/offline-design.md` | Offline regions: the shipped design, what was deliberately left out, and the two attempts it took. |
 | `docs/typed-style-api.md` | Design of the generated typed style API (built). |
 | `docs/experimental-web-core-wasm.md` | mbgl-core → WASM: status, build steps, what's left. |
 | `docs/3d-models-research.md` | How 3D models work in MapLibre; the implementation plan. |
@@ -456,6 +569,21 @@ specific traps. The *why* for every one is in `docs/decision-log.md`.
 - The **input device matters**. Trackpad pinch (`onScaleUpdate`, a drifting focal centroid on
   Windows/Linux) and mouse wheel (`onPointerSignal`) are different code paths with different
   bugs. Confirm *how* the user reproduces before diagnosing.
+- **The map must never outrank Flutter's own arbitration, and the thing that can is the GLOBAL
+  POINTER ROUTE** in `_DesktopMapGestures`. It bypasses hit testing entirely, so while it fired on
+  "the pointer is inside the map's rectangle" no widget an app could place above the map was able to
+  stop the map stealing the wheel and the trackpad. It is now gated on the true cursor
+  *hit-testing* to the map, which is all it was ever for (GTK reports a stale pan-zoom position).
+  **Keep it that narrow.** An overlay that hit-tests opaquely then stops the map by itself, and apps
+  need nothing in their widget tree — which is the bar for this API. Note web is a different
+  mechanism entirely: the map is a DOM element there, so overlays need `PointerInterceptor`.
+- **A stand-in test that reproduces the HANDLER proves nothing about a widget that also registers a
+  global route.** One passed while the real `MapLibreMap` still zoomed, and the mismatch was written
+  off as an unexplained anomaly for half a day. Arbitration is a property of everything registered,
+  not of the handler — so a fix about arbitration must be tested against the real widget.
+- **Decoration is paint; paint has no bearing on hit testing.** A `DecoratedBox` looks solid and
+  hit-tests as a hole — that is why the attribution bar leaked gestures to the map. `Container(color:)`
+  and `ColoredBox` are opaque; `DecoratedBox` is not.
 - mbgl's **model matrix takes X/Y in world pixels but Z in metres**, and map model space is
   **left-handed** (X east, Y south, Z up) — so the standard `rotate_z` is already clockwise from
   above; negating it runs headings backwards.
@@ -469,7 +597,16 @@ specific traps. The *why* for every one is in `docs/decision-log.md`.
   Flutter's raster context — they use different displays. Share via a **dmabuf** (kernel fd) on
   Linux, IOSurface on Apple, a D3D11 shared handle on Windows.
 - Windows: Flutter's consumer needs a **legacy** DXGI shared handle (no keyed mutex); some drivers
-  can only import the NT handle into Vulkan. Detect and fall back to CPU. ANGLE share-handle
+  can only import the NT handle into Vulkan. Detect and fall back to CPU — **by asking
+  `vkGetPhysicalDeviceImageFormatProperties2` (+ `VkPhysicalDeviceExternalImageFormatInfo`, KMT)
+  when the presenter is created**, not by the import succeeding: Intel UHD 630 on driver
+  31.0.101.2145 reports the KMT import unsupported, yet accepts it and never shares the memory
+  (every frame reads back zeros, a white map). The query needs `VK_KHR_external_memory_capabilities`
+  on the 1.0 instance, and must run before `mbl_map_d3d_active` reports true, because Dart
+  commits to the GPU texture on it. One `VkInstance` per process, shared by every map
+  (`shared-vk-instance.patch`): creating one initialises every installed driver, ~0.44 s per map
+  on a hybrid laptop. Never share the `VkDevice` — one per map keeps a lost device to its map.
+  ANGLE share-handle
   textures **must be `DXGI_FORMAT_B8G8R8A8_UNORM`** or the map is white.
 - Web: **`glFlush()` after blitting to the canvas** in an rAF callback. Under ANGLE/D3D11 the blit
   can sit unsubmitted and the browser composites a stale canvas.
@@ -484,11 +621,23 @@ specific traps. The *why* for every one is in `docs/decision-log.md`.
 - Camera commands are applied on the render thread, so the newest transform runs *ahead* of the
   frame on screen. Anchored overlays must project against the **presented** generation
   (`mbl_map_presented_generation`) or they swim.
+- **An engine-native camera animation reports only its END.** `easeTo`/`flyTo`/`fitBounds` run
+  inside mbgl and fire `transitionFinishFn` once (on finish *or* supersession) — so a controller
+  that ticks the camera only where Dart applies a step is silent for the whole flight, and every
+  glued widget overlay freezes until it lands. `_awaitCameraMove` returns through
+  `tickWhileAnimating` for exactly this reason. **Any new engine-driven animated command must do the
+  same**; only `jumpTo` and the Dart-stepped `moveCamera(duration:)` tick on their own.
 
 ### mbgl behaviour
 
 - **Loading a style overwrites style-level state** — transition options are replaced by the
   document's, and **every custom layer is dropped**. Re-apply from `onDidFinishLoadingStyle`.
+- **mbgl injects its own annotation layers into EVERY style**, on every load:
+  `AnnotationManager::updateStyle()` adds `org.maplibre.annotations.points` (and
+  `…annotations.shape.<n>` per shape) whether or not anything uses them. They are in no style
+  document and have no gl-js counterpart, so `mbl_map_get_layer_ids` filters them out of the
+  listing by prefix — reachable by id, just not enumerated. A `contains` assertion cannot see this;
+  assert the exact layer list.
 - The style JSON path buys the whole spec through `convertJSON<T>`. Parse **synchronously on the
   calling thread** (it needs no map) so bad JSON throws immediately; post only the mutation.
 - `mbgl::LatLng`'s constructor **throws on NaN/inf/|lat|>90**, and a throw across `extern "C"` is
@@ -500,25 +649,128 @@ specific traps. The *why* for every one is in `docs/decision-log.md`.
 - Raw `CustomLayer` is a dead end off OpenGL (`CustomLayerFactory` is `#ifdef`-gated);
   `CustomDrawableLayer` is the portable escape hatch.
 - Pitch is clamped to `DEFAULT_PITCH_MAX` = 60°.
+- **The device pixel ratio is fixed at construction and there is no setter.**
+  `HeadlessFrontend` takes it in its constructor and stores it privately;
+  `Map` has `setSize` and nothing for the ratio. So a display-scale change — a window dragged
+  between a Retina and a non-Retina monitor, an accessibility zoom — cannot be honoured without
+  destroying and recreating the map, which costs the style, the cached tiles and every app-added
+  layer. `resize` therefore takes a `Size` and nothing else: it used to take a ratio that all five
+  tiers discarded, and **an interface that accepts a parameter it cannot use reads as supported**.
+  What IS worth getting right is the value at construction — `MapOptions.pixelRatio`, filled in by
+  `MapLibreMap` from its own `MediaQuery`. Reading it from `PlatformDispatcher.implicitView`, as
+  the tiers did, is the primary display's, and wrong for a second window or a window opened on a
+  differently-scaled display.
+- **Two of mbgl's own camera primitives are broken; do not use either.**
+  `Transform::rotateBy` computes `sqrt(pow(2, offset.x) + pow(2, offset.y))` — 2ˣ+2ʸ, not x²+y² —
+  so its centre-nudge heuristic always fires left/above centre and never right/below.
+  `Map::pitchBy` **subtracts** its argument, so `pitchBy(+10)` tilts down. Build both on
+  `jumpTo(CameraOptions().withBearing(…).withAnchor(…))` / `.withPitch(…)`, as
+  `mbl_map_rotate_by`/`mbl_map_pitch_by` do. Both are upstream-PR candidates.
+- **mbgl uses URL templates as regexes without escaping them, and the DEFAULT tile server options
+  break on it.** `util::mapbox::createTokenMap` / `isNormalizedSourceURL` compile a
+  `TileServerOptions` template into a pattern; an unescaped `{` is an ECMAScript quantifier, and
+  MapLibre's glyphs (`/font/{fontstack}/{start}-{end}.pbf`) and sprites
+  (`/{path}/sprite{scale}.{format}`) templates both have one. Fixed by
+  `patches/offline-url-template-regex.patch`. Two things generalise: the gate and the extractor
+  disagreeing about what a token is was the real defect (escaping alone turns the abort into every
+  glyph URL canonicalising to `maplibre://fonts`), and **a `regex_error` rather than a match failure
+  means a pattern was CONSTRUCTED from bad data** — which is what narrows the search from "somewhere
+  in mbgl" to "where does mbgl build a pattern out of data".
+- **`FileSourceManager` remembers file sources WEAKLY.** `getFileSource(…)`, configure it, return —
+  and it is destroyed on the way out, so the next map builds a fresh one without your change. This
+  has now cost two debugging sessions (the offline `DatabaseFileSource`, then the request
+  transform) and it presents identically both times: the call reports success and the thing never
+  fires. Hold a strong reference for the process lifetime, and remember that doing so BAKES IN the
+  current `ResourceOptions` — which is why `mbl_configure` refuses once anything has pinned one.
+- **Only `OnlineFileSource` honours `setResourceTransform`.** Every other `FileSource` subclass
+  inherits an empty body — not pure virtual, not logged — so installing it on the source a map
+  actually talks to (the resource loader) compiles, links, runs and silently drops your callback.
+  Ask for `FileSourceType::Network`.
+- **Anything mbgl gives you that owns a thread must not be destroyed at static-destruction time.**
+  A namespace-scope `shared_ptr<DatabaseFileSource>` releasing its last reference at exit joins the
+  database thread while the runtime is tearing itself down: `system_error: mutex lock failed:
+  Invalid argument`, and a non-zero exit **after** every test has passed. Hold such things in an
+  intentionally leaked function-local `new`. Conversely you MUST hold a strong reference —
+  `FileSourceManager` remembers file sources weakly, so without one the thread dies as soon as no
+  map references it, mid-download.
+- **`CameraOptions::anchor` is silently discarded whenever `center` is set**
+  (`transform.cpp`: `anchor = camera.center ? nullopt : camera.anchor`). Since `mbl_map_set_camera`
+  always sends a centre, an anchored rotate/zoom can never be implemented as get-camera-then-
+  set-camera — and a centre-anchored test cannot detect it, because the centre is a fixed point
+  either way.
+- **`ScaleUpdateDetails.rotation` arrives WRAPPED.** Flutter derives it from `atan2` differences, so
+  a geometric 4.6° twist can be reported as −6.203 rad. Thresholding the raw value means the
+  deadzone is exceeded on the first update of *any* two-finger gesture. Unwrap each frame's delta
+  into (−π, π] and accumulate your own total.
 
 ### Verification traps
 
 - **GDI screen capture cannot capture Flutter's ANGLE/D3D external texture** — `CopyFromScreen`
   and `PrintWindow` show the map area **white** even when it renders correctly. Verify with core
   diagnostics or a harness PNG, never a Windows screenshot.
+- **`Flow` reports the LAYOUT origin for a child it did not paint**, so `tester.getCenter` on a
+  marker the overlay skipped returns ~(0,0) rather than throwing — which reads as "the marker is in
+  the wrong place" instead of "it was culled". Check whether the point is actually on screen before
+  believing a projection failure.
 - **The Android emulator cannot composite a GPU-produced `SurfaceProducer` buffer** (a foreign
   EGL context's HardwareBuffer). Zero-copy reads as white there in *every* configuration; it is a
   documented emulator bug, not ours. Do not chase it — use a physical device. CPU present works.
-- Simulator-only rendering artifacts are real: the iOS Simulator's offscreen Metal produced
-  1-px tile seams that a physical device does not.
+- **"Simulator-only" is a symptom, not a diagnosis.** The iOS-Simulator tile seams were written
+  off for six weeks as a Metal-translation quirk because they were clean on device and on macOS.
+  The actual cause was a real upstream bug: `mtl::OffscreenTextureResource` creates the stencil
+  texture inside `#if !TARGET_OS_SIMULATOR` and never attaches the combined depth-stencil
+  texture it allocates instead, so `makeDepthStencilState` applies no stencil descriptor and
+  **every stencil test passes** — tile clipping masks stop clipping and each tile draws its
+  buffered overhang over its neighbours. Fixed by `patches/metal-simulator-stencil-attachment.patch`.
+  When a platform is the only one showing an artifact, look for what that platform's `#if`s
+  actually exclude before concluding the platform is lying.
 - A warm browser profile serves a cached `.wasm` despite `Cache-Control: no-store` — relaunch
   headless Edge with a fresh `--user-data-dir` after rebuilding.
+- **"All tests passed" followed by a non-zero exit is a FAILING suite.** `dart test` prints its
+  summary before the VM tears the process down, so a static-destruction abort lands *after* the
+  green line and is easy to read as noise. Check the exit code, and diagnose with a control run —
+  a group that touches none of the new code exiting 0 localises it immediately.
 
 ### Flutter / Dart
 
 - **`createTicker()` does an inherited-widget lookup**, so a lazy `late final _ticker = …`
   constructs it inside `dispose()` when it never ran, asserting on a deactivated element. Create
   tickers in `initState`.
+- **Adding a gesture forces a decision about the taps it is made of.** Double-tap-to-zoom made a
+  double tap report TWO `onTap` events as well as the zoom — so the example app dropped two pins
+  every time the user zoomed. Apple and Android both suppress the single tap
+  (`requireGestureRecognizerToFail:` / `onSingleTapConfirmed`); only gl-js reports both, because
+  that is what a browser does with click and dblclick. We suppress, which costs **~300 ms of
+  latency on every map tap** — inherent, since a tap is not known to be single until the window
+  closes — and `MapGestureSettings.doubleTapZoomEnabled: false` removes the gesture and the
+  latency together. Consequence for tests: `pump()` after `tapAt` no longer sees the tap, and an
+  `expect(taps, isEmpty)` right after a pump now passes whether or not the tap was eaten. Settle
+  past the window or the assertion is vacuous.
+- **What decides whether a widget blocks the map is which SIDE OF THE GESTURE LAYER it is on, not
+  its hit-test behaviour.** A `Card` the app stacks over the map is outside it and must block — an
+  opaque hit stops the stack from testing the map beneath, so the map's recognisers never enter the
+  arena. A MARKER must not block, because dragging from a pin has to pan the map, and pins cover
+  the interesting parts of a map. Both come from the same mechanism, so the marker overlay is
+  composited INSIDE the gesture layer (passed down into `_TextureMapView`, not stacked over it):
+  with the gesture layer an ancestor of the pins, the arena separates tap-selects-pin from
+  drag-pans-map by itself. **Fixing one of these two without a test for the other silently breaks
+  it** — `gestures_over_overlay_test.dart` and `marker_gestures_test.dart` are a pair.
+- **Adding a recognizer to the map's gesture arena changes gestures that already work.** A
+  `DoubleTapGestureRecognizer` beside the map's scale recognizer stops a drag made of a SINGLE move
+  event then release from panning — the scale recognizer has not been declared the winner when the
+  pointer goes up, and Flutter does not replay the move. Real drags produce a move per frame so it
+  is invisible on a device. Recognise extra gestures on the raw `Listener` the gesture layer
+  already has, and keep the drag helper in `gesture_settings_test.dart` at ONE move: that is what
+  notices.
+- **A hot restart runs no `dispose()` and frees every `NativeCallable` of the old isolate
+  group, but native state survives it.** Maps, the request transform and offline observers all
+  outlive the isolate, so the next call through a stored pointer jumps into a freed trampoline
+  (SIGSEGV, `pc == far`). The process-wide mbgl log observer made it near-certain: one glyph 404
+  from any map fanned out to every map's diagnostic callback. Hence the callback gate (§5e).
+  `NativeFinalizer`s are the hook because `Isolate::Shutdown` runs them BEFORE
+  `LowLevelShutdown` deletes the isolate's FFI callbacks. Reproduce with `Isolate.spawnUri` (a
+  new isolate GROUP, as a restart makes); a plain `Isolate.spawn` shares the group and its
+  trampoline pages, and may not fault. `test/isolate_shutdown_test.dart` does exactly that.
 - **`RenderRepaintBoundary.toImage()` waits on a real raster-pipeline callback** that
   `flutter_test`'s fake async never delivers. Rasterizer tests **must** use `tester.runAsync` or
   they hang to the 10-minute timeout.
@@ -527,6 +779,19 @@ specific traps. The *why* for every one is in `docs/decision-log.md`.
 - `LatLng(lat, lng)` ⇄ maplibre `[lng, lat]` — flip at *every* boundary. The #1 source of web bugs.
 
 ### Build system
+
+- **A new `extern "C"` entry point in `maplibre_flutter_core.cpp` must go AFTER the anonymous
+  namespace closes.** One opens at ~line 371 and does not close for another 900 lines, so a function
+  added "next to the code it relates to" silently gets internal linkage, is dead-stripped, and fails
+  at runtime with `dlsym: symbol not found` — while the header, the declaration and
+  `FFI_PLUGIN_EXPORT` all look right. `nm` showing the symbol absent *entirely* (not even mangled) is
+  the tell.
+
+- **An async C ABI entry point that can DECLINE must say so synchronously.** If a callback-taking
+  function can return without ever calling back (an id the shim holds nothing for, a map that is
+  gone), the Dart Future built on it hangs forever. Return whether it dispatched. A timeout is the
+  wrong fix twice over: it cannot tell "slow" from "never", and closing a `NativeCallable` the
+  engine might still hold is a use-after-free.
 
 - **`set_source_files_properties` is directory-scoped** and silently no-ops for a target defined
   in a submodule subdirectory. Use `target_compile_definitions`.

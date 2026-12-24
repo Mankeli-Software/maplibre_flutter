@@ -1,0 +1,5 @@
+# The maplibre-gl-js source submodule is vendored for reading and for testing
+# patches against (see docs/upstream-text-centring/). It must NOT ship in the
+# published archive; at runtime gl-js is loaded from unpkg, pinned by
+# maplibreGlVersion in lib/src/maplibre_gl_loader.dart.
+third_party/

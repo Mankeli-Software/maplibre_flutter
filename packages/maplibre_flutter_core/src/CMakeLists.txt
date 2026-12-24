@@ -15,7 +15,16 @@
 #   primitives (libuv/curl/png/jpeg/webp/ICU). Present is CPU pixel-buffer (GL has no
 #   public texture handle); zero-copy (FlTextureGL / D3D shared handle) is a later step.
 cmake_minimum_required(VERSION 3.25)
-project(maplibre_flutter_core CXX C)
+
+# The Apple toolchain prepends its flags to their cached value on every configure;
+# these two calls keep the flags the same from one configure to the next, so a
+# rerun of the build hook does not rebuild all of mbgl-core (see the module).
+# On Apple, OBJC and OBJCXX are enabled here rather than in the Apple arm below,
+# so their flags exist to be fixed up too (MFC_TOOLCHAIN_LANGUAGES).
+include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/toolchain_flags.cmake")
+mfc_toolchain_flags_before_project()
+project(maplibre_flutter_core CXX C ${MFC_TOOLCHAIN_LANGUAGES})
+mfc_toolchain_flags_after_project()
 
 set(CMAKE_CXX_STANDARD 20) # mbgl-core requires C++20.
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -107,10 +116,26 @@ else()
   # platform + GL/EGL headless backend below, mirroring platform/linux/linux.cmake.
   # cmake/opengl.cmake (included before the CORE_ONLY return) compiles the GL
   # renderer into mbgl-core.
+  #
+  # MAPLIBRE_FLUTTER_LINUX_VULKAN builds the VULKAN backend on Linux instead. It is
+  # NOT a shipping configuration — Linux ships GL. It exists so the Windows arm,
+  # which is Vulkan, has an off-target verification path at all: Mesa's lavapipe
+  # gives a software Vulkan device in the same container the GL checks use.
+  # CLAUDE.md §11 forbids extrapolating a Windows behaviour from another platform,
+  # and this is the way to stop guessing. Only the headless backend differs; the
+  # Vulkan renderer core, shaders and glslang/SPIRV/VMA come from the root's
+  # cmake/vulkan.cmake, keyed on MLN_WITH_VULKAN.
+  option(MAPLIBRE_FLUTTER_LINUX_VULKAN
+         "Build the Vulkan backend on Linux (verification only; Linux ships GL)" OFF)
   set(MLN_WITH_CORE_ONLY ON CACHE BOOL "" FORCE)
   set(MLN_WITH_METAL OFF CACHE BOOL "" FORCE)
-  set(MLN_WITH_VULKAN OFF CACHE BOOL "" FORCE)
-  set(MLN_WITH_OPENGL ON CACHE BOOL "" FORCE)
+  if(MAPLIBRE_FLUTTER_LINUX_VULKAN)
+    set(MLN_WITH_VULKAN ON CACHE BOOL "" FORCE)
+    set(MLN_WITH_OPENGL OFF CACHE BOOL "" FORCE)
+  else()
+    set(MLN_WITH_VULKAN OFF CACHE BOOL "" FORCE)
+    set(MLN_WITH_OPENGL ON CACHE BOOL "" FORCE)
+  endif()
 endif()
 
 add_subdirectory("${MLN_ROOT}" "${CMAKE_CURRENT_BINARY_DIR}/mbgl" EXCLUDE_FROM_ALL)
@@ -369,7 +394,13 @@ elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   find_package(PNG REQUIRED)
   find_package(PkgConfig REQUIRED)
   find_package(Threads REQUIRED)
+  # EGL/GL stay linked even on the Vulkan verification arm. Only mbgl's RENDERER
+  # switches; the shim still compiles maplibre_flutter_core_gl.cpp (the zero-copy
+  # EGLImage present helper), which references GL symbols at link time whether or
+  # not it is ever called. Dropping the link left the harness with undefined
+  # references to glGetError/glBindTexture.
   find_package(OpenGL REQUIRED EGL) # GLVND libOpenGL + libEGL
+  set(_linux_gl_libs OpenGL::EGL)
   pkg_search_module(WEBP libwebp REQUIRED)
   pkg_search_module(LIBUV libuv REQUIRED)
   pkg_search_module(ICUUC icu-uc)
@@ -415,12 +446,24 @@ elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     "${_def}/util/thread_local.cpp"
     "${_def}/util/timer.cpp"
     "${_def}/util/utf.cpp"
+  )
+
+  if(MAPLIBRE_FLUTTER_LINUX_VULKAN)
+    # Verification-only arm: swap the GL/EGL headless backend for the Vulkan one
+    # (the same single file the Windows arm hand-attaches). Everything else about
+    # the Linux platform attach is backend-agnostic.
+    target_sources(mbgl-core PRIVATE "${_def}/vulkan/headless_backend.cpp")
+    target_include_directories(mbgl-core PRIVATE
+                               "${MLN_ROOT}/vendor/Vulkan-Headers/include")
+  else()
     # GL headless backend (off-screen render target) + EGL context (headless,
     # works under Mesa software GL).
-    "${_def}/gl/headless_backend.cpp"
-    "${_lnx}/gl_functions.cpp"
-    "${_lnx}/headless_backend_egl.cpp"
-  )
+    target_sources(mbgl-core PRIVATE
+      "${_def}/gl/headless_backend.cpp"
+      "${_lnx}/gl_functions.cpp"
+      "${_lnx}/headless_backend_egl.cpp"
+    )
+  endif()
 
   target_include_directories(mbgl-core
     PUBLIC
@@ -455,7 +498,7 @@ elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     PNG::PNG
     mbgl-vendor-nunicode
     mbgl-vendor-sqlite
-    OpenGL::EGL
+    ${_linux_gl_libs}
   )
 
 elseif(WIN32)
@@ -728,6 +771,22 @@ if(MAPLIBRE_FLUTTER_BUILD_HARNESS)
   target_link_libraries(shaping_probe PRIVATE maplibre_flutter_core mbgl-core)
   target_include_directories(shaping_probe PRIVATE "${MLN_ROOT}/src" "${MLN_ROOT}/include")
 
+  # Offline URL canonicalisation: asserts
+  # patches/offline-url-template-regex.patch against mbgl's own
+  # canonicalize*URL, plus the MapTiler cases from mbgl's suite that the patch
+  # must not change. No map, no GPU, no network. Needs mbgl's private headers
+  # (src/mbgl/util/mapbox.hpp) the same way shaping_probe does.
+  add_executable(offline_url_probe offline_url_probe.cpp)
+  target_link_libraries(offline_url_probe PRIVATE maplibre_flutter_core mbgl-core)
+  target_include_directories(offline_url_probe PRIVATE "${MLN_ROOT}/src" "${MLN_ROOT}/include")
+
+  # What selecting a tile server buys: the api key is inert under the default
+  # configuration and live under a named one. Same shape as offline_url_probe —
+  # mbgl's own URL normalisation, no map, no GPU, no network.
+  add_executable(tile_server_probe tile_server_probe.cpp)
+  target_link_libraries(tile_server_probe PRIVATE maplibre_flutter_core mbgl-core)
+  target_include_directories(tile_server_probe PRIVATE "${MLN_ROOT}/src" "${MLN_ROOT}/include")
+
   # Renders a model at four points around a circular path, to check its facing
   # against its direction of travel.
   add_executable(drive_probe drive_probe.cpp)
@@ -740,4 +799,45 @@ if(MAPLIBRE_FLUTTER_BUILD_HARNESS)
   target_include_directories(gltf_probe PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}"
                                                 "${MLN_ROOT}/src")
   target_link_libraries(gltf_probe PRIVATE mbgl-core mbgl-compiler-options)
+
+  # Make the probes runnable by something. They all return non-zero on failure
+  # and were, until now, built by nothing and run by nothing — CLAUDE.md §7
+  # described them as "ctest-style" but there was no enable_testing(), no
+  # add_test(), and no CI or melos reference.
+  #
+  # Labels matter for CI: `hermetic` needs no GPU, no network and no fonts, so it
+  # can run on any runner; `gpu` drives a real headless map and `network` fetches
+  # a style, so those two want a runner that has both. render_harness and
+  # drive_probe stay out — they are eyeball tools that write a PNG and assert
+  # nothing.
+  enable_testing()
+
+  set(_demo_glb
+      "${CMAKE_CURRENT_SOURCE_DIR}/../../maplibre_flutter/example/assets/models/demo_vehicle.glb")
+
+  add_test(NAME shaping_probe COMMAND shaping_probe)
+  set_tests_properties(shaping_probe PROPERTIES LABELS "hermetic" TIMEOUT 60)
+
+  add_test(NAME offline_url_probe COMMAND offline_url_probe)
+  set_tests_properties(offline_url_probe PROPERTIES LABELS "hermetic" TIMEOUT 60)
+
+  add_test(NAME tile_server_probe COMMAND tile_server_probe)
+  set_tests_properties(tile_server_probe PROPERTIES LABELS "hermetic" TIMEOUT 60)
+
+  if(EXISTS "${_demo_glb}")
+    add_test(NAME gltf_probe COMMAND gltf_probe "${_demo_glb}")
+    set_tests_properties(gltf_probe PROPERTIES LABELS "hermetic" TIMEOUT 120)
+  endif()
+
+  add_test(NAME proj_probe COMMAND proj_probe)
+  set_tests_properties(proj_probe PROPERTIES LABELS "gpu;network" TIMEOUT 300)
+
+  # The procedural pyramid, not a .glb: no asset dependency and it is the mesh
+  # the colour assertions are written against. spinDps (arg 9) MUST be non-zero
+  # or the animation check has nothing to observe.
+  add_test(NAME model_harness
+           COMMAND model_harness "${CMAKE_CURRENT_BINARY_DIR}/model-out"
+                   37.7749 -122.4194 15 55 0 200
+                   "https://demotiles.maplibre.org/style.json" 90)
+  set_tests_properties(model_harness PROPERTIES LABELS "gpu;network" TIMEOUT 600)
 endif()

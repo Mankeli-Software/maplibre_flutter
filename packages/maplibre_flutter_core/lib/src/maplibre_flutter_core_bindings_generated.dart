@@ -5,6 +5,511 @@
 import 'dart:ffi' as ffi;
 
 @ffi.Native<
+  ffi.Void Function(
+    ffi.Pointer<MblMap>,
+    ffi.Pointer<
+      ffi.NativeFunction<
+        ffi.Void Function(
+          ffi.Pointer<ffi.Void> user,
+          ffi.Int32 kind,
+          ffi.Int32 severity,
+          ffi.Pointer<ffi.Char> message,
+        )
+      >
+    >,
+    ffi.Pointer<ffi.Void>,
+  )
+>()
+external void mbl_map_set_diagnostic_callback(
+  ffi.Pointer<MblMap> map,
+  ffi.Pointer<
+    ffi.NativeFunction<
+      ffi.Void Function(
+        ffi.Pointer<ffi.Void> user,
+        ffi.Int32 kind,
+        ffi.Int32 severity,
+        ffi.Pointer<ffi.Char> message,
+      )
+    >
+  >
+  callback,
+  ffi.Pointer<ffi.Void> user,
+);
+
+@ffi.Native<ffi.Uint64 Function()>()
+external int mbl_dart_session_open();
+
+@ffi.Native<ffi.Void Function(ffi.Pointer<ffi.Void>)>()
+external void mbl_dart_session_close(ffi.Pointer<ffi.Void> session);
+
+@ffi.Native<ffi.Int Function(ffi.Uint64, ffi.Pointer<ffi.Void>)>()
+external int mbl_dart_callback_register(
+  int session,
+  ffi.Pointer<ffi.Void> callback,
+);
+
+@ffi.Native<ffi.Void Function(ffi.Pointer<ffi.Void>)>()
+external void mbl_dart_callback_unregister(ffi.Pointer<ffi.Void> callback);
+
+@ffi.Native<
+  ffi.Int Function(ffi.Pointer<ffi.Char>, ffi.Uint64, ffi.Pointer<ffi.Char>)
+>()
+external int mbl_configure(
+  ffi.Pointer<ffi.Char> cache_path,
+  int max_cache_bytes,
+  ffi.Pointer<ffi.Char> api_key,
+);
+
+@ffi.Native<ffi.Pointer<ffi.Char> Function()>()
+external ffi.Pointer<ffi.Char> mbl_get_cache_path();
+
+@ffi.Native<ffi.Int Function(ffi.Int32)>()
+external int mbl_configure_tile_server(int server);
+
+@ffi.Native<ffi.Int Function()>()
+external int mbl_prewarm();
+
+@ffi.Native<ffi.Void Function()>()
+external void mbl_clear_prewarmed_resources();
+
+@ffi.Native<ffi.Int Function(ffi.Pointer<ffi.Char>)>()
+external int mbl_set_http_headers(ffi.Pointer<ffi.Char> rules_json);
+
+@ffi.Native<ffi.Pointer<ffi.Char> Function(ffi.Pointer<ffi.Char>)>()
+external ffi.Pointer<ffi.Char> mbl_http_headers_for_url(
+  ffi.Pointer<ffi.Char> url,
+);
+
+@ffi.Native<
+  ffi.Int Function(
+    ffi.Pointer<
+      ffi.NativeFunction<
+        ffi.Void Function(
+          ffi.Pointer<ffi.Void> user,
+          ffi.Uint64 request_id,
+          ffi.Int32 kind,
+          ffi.Pointer<ffi.Char> url,
+        )
+      >
+    >,
+    ffi.Pointer<ffi.Void>,
+  )
+>()
+external int mbl_set_request_transform(
+  ffi.Pointer<
+    ffi.NativeFunction<
+      ffi.Void Function(
+        ffi.Pointer<ffi.Void> user,
+        ffi.Uint64 request_id,
+        ffi.Int32 kind,
+        ffi.Pointer<ffi.Char> url,
+      )
+    >
+  >
+  callback,
+  ffi.Pointer<ffi.Void> user,
+);
+
+@ffi.Native<ffi.Void Function(ffi.Uint64, ffi.Pointer<ffi.Char>)>()
+external void mbl_transform_reply(int request_id, ffi.Pointer<ffi.Char> url);
+
+@ffi.Native<
+  ffi.Void Function(
+    ffi.Pointer<ffi.Char>,
+    ffi.Double,
+    ffi.Double,
+    ffi.Double,
+    ffi.Double,
+    ffi.Double,
+    ffi.Double,
+    ffi.Float,
+    ffi.Int,
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Uint32,
+    ffi.Pointer<
+      ffi.NativeFunction<
+        ffi.Void Function(
+          ffi.Pointer<ffi.Void> user,
+          ffi.Int64 region_id,
+          ffi.Pointer<ffi.Char> error,
+        )
+      >
+    >,
+    ffi.Pointer<ffi.Void>,
+  )
+>()
+external void mbl_offline_create_region(
+  ffi.Pointer<ffi.Char> style_url,
+  double north,
+  double south,
+  double east,
+  double west,
+  double min_zoom,
+  double max_zoom,
+  double pixel_ratio,
+  int include_ideographs,
+  ffi.Pointer<ffi.Uint8> metadata,
+  int metadata_len,
+  ffi.Pointer<
+    ffi.NativeFunction<
+      ffi.Void Function(
+        ffi.Pointer<ffi.Void> user,
+        ffi.Int64 region_id,
+        ffi.Pointer<ffi.Char> error,
+      )
+    >
+  >
+  callback,
+  ffi.Pointer<ffi.Void> user,
+);
+
+@ffi.Native<
+  ffi.Void Function(
+    ffi.Int64,
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Uint32,
+    ffi.Pointer<
+      ffi.NativeFunction<
+        ffi.Void Function(
+          ffi.Pointer<ffi.Void> user,
+          ffi.Int64 region_id,
+          ffi.Pointer<ffi.Char> error,
+        )
+      >
+    >,
+    ffi.Pointer<ffi.Void>,
+  )
+>()
+external void mbl_offline_set_metadata(
+  int region_id,
+  ffi.Pointer<ffi.Uint8> metadata,
+  int metadata_len,
+  ffi.Pointer<
+    ffi.NativeFunction<
+      ffi.Void Function(
+        ffi.Pointer<ffi.Void> user,
+        ffi.Int64 region_id,
+        ffi.Pointer<ffi.Char> error,
+      )
+    >
+  >
+  callback,
+  ffi.Pointer<ffi.Void> user,
+);
+
+@ffi.Native<
+  ffi.Void Function(
+    ffi.Pointer<
+      ffi.NativeFunction<
+        ffi.Void Function(
+          ffi.Pointer<ffi.Void> user,
+          ffi.Pointer<ffi.Char> json,
+        )
+      >
+    >,
+    ffi.Pointer<ffi.Void>,
+  )
+>()
+external void mbl_offline_list_regions(
+  ffi.Pointer<
+    ffi.NativeFunction<
+      ffi.Void Function(ffi.Pointer<ffi.Void> user, ffi.Pointer<ffi.Char> json)
+    >
+  >
+  callback,
+  ffi.Pointer<ffi.Void> user,
+);
+
+@ffi.Native<ffi.Void Function(ffi.Int64, ffi.Int32)>()
+external void mbl_offline_set_download_state(int region_id, int state);
+
+@ffi.Native<
+  ffi.Int Function(
+    ffi.Int64,
+    ffi.Pointer<
+      ffi.NativeFunction<
+        ffi.Void Function(
+          ffi.Pointer<ffi.Void> user,
+          ffi.Int64 region_id,
+          ffi.Int32 state,
+          ffi.Uint64 completed_resources,
+          ffi.Uint64 required_resources,
+          ffi.Int required_is_precise,
+          ffi.Uint64 completed_bytes,
+          ffi.Uint64 completed_tiles,
+          ffi.Uint64 required_tiles,
+          ffi.Uint64 completed_tile_bytes,
+        )
+      >
+    >,
+    ffi.Pointer<ffi.Void>,
+  )
+>()
+external int mbl_offline_get_region_status(
+  int region_id,
+  ffi.Pointer<
+    ffi.NativeFunction<
+      ffi.Void Function(
+        ffi.Pointer<ffi.Void> user,
+        ffi.Int64 region_id,
+        ffi.Int32 state,
+        ffi.Uint64 completed_resources,
+        ffi.Uint64 required_resources,
+        ffi.Int required_is_precise,
+        ffi.Uint64 completed_bytes,
+        ffi.Uint64 completed_tiles,
+        ffi.Uint64 required_tiles,
+        ffi.Uint64 completed_tile_bytes,
+      )
+    >
+  >
+  callback,
+  ffi.Pointer<ffi.Void> user,
+);
+
+@ffi.Native<
+  ffi.Int Function(
+    ffi.Int64,
+    ffi.Pointer<
+      ffi.NativeFunction<
+        ffi.Void Function(
+          ffi.Pointer<ffi.Void> user,
+          ffi.Int64 region_id,
+          ffi.Int32 state,
+          ffi.Uint64 completed_resources,
+          ffi.Uint64 required_resources,
+          ffi.Int required_is_precise,
+          ffi.Uint64 completed_bytes,
+          ffi.Uint64 completed_tiles,
+          ffi.Uint64 required_tiles,
+          ffi.Uint64 completed_tile_bytes,
+        )
+      >
+    >,
+    ffi.Pointer<
+      ffi.NativeFunction<
+        ffi.Void Function(
+          ffi.Pointer<ffi.Void> user,
+          ffi.Int64 region_id,
+          ffi.Int is_tile_limit,
+          ffi.Pointer<ffi.Char> message,
+        )
+      >
+    >,
+    ffi.Pointer<ffi.Void>,
+  )
+>()
+external int mbl_offline_set_observer(
+  int region_id,
+  ffi.Pointer<
+    ffi.NativeFunction<
+      ffi.Void Function(
+        ffi.Pointer<ffi.Void> user,
+        ffi.Int64 region_id,
+        ffi.Int32 state,
+        ffi.Uint64 completed_resources,
+        ffi.Uint64 required_resources,
+        ffi.Int required_is_precise,
+        ffi.Uint64 completed_bytes,
+        ffi.Uint64 completed_tiles,
+        ffi.Uint64 required_tiles,
+        ffi.Uint64 completed_tile_bytes,
+      )
+    >
+  >
+  on_progress,
+  ffi.Pointer<
+    ffi.NativeFunction<
+      ffi.Void Function(
+        ffi.Pointer<ffi.Void> user,
+        ffi.Int64 region_id,
+        ffi.Int is_tile_limit,
+        ffi.Pointer<ffi.Char> message,
+      )
+    >
+  >
+  on_error,
+  ffi.Pointer<ffi.Void> user,
+);
+
+@ffi.Native<
+  ffi.Void Function(
+    ffi.Int64,
+    ffi.Pointer<
+      ffi.NativeFunction<
+        ffi.Void Function(
+          ffi.Pointer<ffi.Void> user,
+          ffi.Int64 region_id,
+          ffi.Pointer<ffi.Char> error,
+        )
+      >
+    >,
+    ffi.Pointer<ffi.Void>,
+  )
+>()
+external void mbl_offline_delete_region(
+  int region_id,
+  ffi.Pointer<
+    ffi.NativeFunction<
+      ffi.Void Function(
+        ffi.Pointer<ffi.Void> user,
+        ffi.Int64 region_id,
+        ffi.Pointer<ffi.Char> error,
+      )
+    >
+  >
+  callback,
+  ffi.Pointer<ffi.Void> user,
+);
+
+@ffi.Native<
+  ffi.Void Function(
+    ffi.Int64,
+    ffi.Pointer<
+      ffi.NativeFunction<
+        ffi.Void Function(
+          ffi.Pointer<ffi.Void> user,
+          ffi.Int64 region_id,
+          ffi.Pointer<ffi.Char> error,
+        )
+      >
+    >,
+    ffi.Pointer<ffi.Void>,
+  )
+>()
+external void mbl_offline_invalidate_region(
+  int region_id,
+  ffi.Pointer<
+    ffi.NativeFunction<
+      ffi.Void Function(
+        ffi.Pointer<ffi.Void> user,
+        ffi.Int64 region_id,
+        ffi.Pointer<ffi.Char> error,
+      )
+    >
+  >
+  callback,
+  ffi.Pointer<ffi.Void> user,
+);
+
+@ffi.Native<ffi.Void Function(ffi.Uint64)>()
+external void mbl_offline_set_tile_count_limit(int limit);
+
+@ffi.Native<
+  ffi.Void Function(
+    ffi.Pointer<
+      ffi.NativeFunction<
+        ffi.Void Function(
+          ffi.Pointer<ffi.Void> user,
+          ffi.Int64 region_id,
+          ffi.Pointer<ffi.Char> error,
+        )
+      >
+    >,
+    ffi.Pointer<ffi.Void>,
+  )
+>()
+external void mbl_offline_pack_database(
+  ffi.Pointer<
+    ffi.NativeFunction<
+      ffi.Void Function(
+        ffi.Pointer<ffi.Void> user,
+        ffi.Int64 region_id,
+        ffi.Pointer<ffi.Char> error,
+      )
+    >
+  >
+  callback,
+  ffi.Pointer<ffi.Void> user,
+);
+
+@ffi.Native<
+  ffi.Void Function(
+    ffi.Pointer<
+      ffi.NativeFunction<
+        ffi.Void Function(
+          ffi.Pointer<ffi.Void> user,
+          ffi.Int64 region_id,
+          ffi.Pointer<ffi.Char> error,
+        )
+      >
+    >,
+    ffi.Pointer<ffi.Void>,
+  )
+>()
+external void mbl_offline_clear_ambient_cache(
+  ffi.Pointer<
+    ffi.NativeFunction<
+      ffi.Void Function(
+        ffi.Pointer<ffi.Void> user,
+        ffi.Int64 region_id,
+        ffi.Pointer<ffi.Char> error,
+      )
+    >
+  >
+  callback,
+  ffi.Pointer<ffi.Void> user,
+);
+
+@ffi.Native<
+  ffi.Void Function(
+    ffi.Uint64,
+    ffi.Pointer<
+      ffi.NativeFunction<
+        ffi.Void Function(
+          ffi.Pointer<ffi.Void> user,
+          ffi.Int64 region_id,
+          ffi.Pointer<ffi.Char> error,
+        )
+      >
+    >,
+    ffi.Pointer<ffi.Void>,
+  )
+>()
+external void mbl_offline_set_maximum_ambient_cache_size(
+  int bytes,
+  ffi.Pointer<
+    ffi.NativeFunction<
+      ffi.Void Function(
+        ffi.Pointer<ffi.Void> user,
+        ffi.Int64 region_id,
+        ffi.Pointer<ffi.Char> error,
+      )
+    >
+  >
+  callback,
+  ffi.Pointer<ffi.Void> user,
+);
+
+@ffi.Native<
+  ffi.Void Function(
+    ffi.Pointer<
+      ffi.NativeFunction<
+        ffi.Void Function(
+          ffi.Pointer<ffi.Void> user,
+          ffi.Int64 region_id,
+          ffi.Pointer<ffi.Char> error,
+        )
+      >
+    >,
+    ffi.Pointer<ffi.Void>,
+  )
+>()
+external void mbl_offline_reset_database(
+  ffi.Pointer<
+    ffi.NativeFunction<
+      ffi.Void Function(
+        ffi.Pointer<ffi.Void> user,
+        ffi.Int64 region_id,
+        ffi.Pointer<ffi.Char> error,
+      )
+    >
+  >
+  callback,
+  ffi.Pointer<ffi.Void> user,
+);
+
+@ffi.Native<
   ffi.Pointer<MblMap> Function(
     ffi.Uint32,
     ffi.Uint32,
@@ -80,6 +585,185 @@ external void mbl_map_scale_by(
   double anchor_x,
   double anchor_y,
 );
+
+@ffi.Native<
+  ffi.Void Function(ffi.Pointer<MblMap>, ffi.Double, ffi.Double, ffi.Double)
+>()
+external void mbl_map_rotate_by(
+  ffi.Pointer<MblMap> map,
+  double degrees,
+  double anchor_x,
+  double anchor_y,
+);
+
+@ffi.Native<ffi.Void Function(ffi.Pointer<MblMap>, ffi.Double)>()
+external void mbl_map_pitch_by(ffi.Pointer<MblMap> map, double degrees);
+
+@ffi.Native<
+  ffi.Void Function(
+    ffi.Pointer<MblMap>,
+    ffi.Pointer<
+      ffi.NativeFunction<
+        ffi.Void Function(ffi.Pointer<ffi.Void> user, ffi.Uint64 token)
+      >
+    >,
+    ffi.Pointer<ffi.Void>,
+  )
+>()
+external void mbl_map_set_camera_finish_callback(
+  ffi.Pointer<MblMap> map,
+  ffi.Pointer<
+    ffi.NativeFunction<
+      ffi.Void Function(ffi.Pointer<ffi.Void> user, ffi.Uint64 token)
+    >
+  >
+  callback,
+  ffi.Pointer<ffi.Void> user,
+);
+
+@ffi.Native<
+  ffi.Void Function(ffi.Pointer<MblMap>, ffi.Pointer<MblCameraOptions>)
+>()
+external void mbl_map_jump_to(
+  ffi.Pointer<MblMap> map,
+  ffi.Pointer<MblCameraOptions> camera,
+);
+
+@ffi.Native<
+  ffi.Void Function(
+    ffi.Pointer<MblMap>,
+    ffi.Pointer<MblCameraOptions>,
+    ffi.Pointer<MblAnimationOptions>,
+    ffi.Uint64,
+  )
+>()
+external void mbl_map_ease_to(
+  ffi.Pointer<MblMap> map,
+  ffi.Pointer<MblCameraOptions> camera,
+  ffi.Pointer<MblAnimationOptions> animation,
+  int token,
+);
+
+@ffi.Native<
+  ffi.Void Function(
+    ffi.Pointer<MblMap>,
+    ffi.Pointer<MblCameraOptions>,
+    ffi.Pointer<MblAnimationOptions>,
+    ffi.Uint64,
+  )
+>()
+external void mbl_map_fly_to(
+  ffi.Pointer<MblMap> map,
+  ffi.Pointer<MblCameraOptions> camera,
+  ffi.Pointer<MblAnimationOptions> animation,
+  int token,
+);
+
+@ffi.Native<ffi.Void Function(ffi.Pointer<MblMap>)>()
+external void mbl_map_cancel_transitions(ffi.Pointer<MblMap> map);
+
+@ffi.Native<
+  ffi.Void Function(
+    ffi.Pointer<MblMap>,
+    ffi.Pointer<MblLatLngBounds>,
+    ffi.Double,
+    ffi.Double,
+    ffi.Double,
+    ffi.Double,
+    ffi.Int32,
+    ffi.Double,
+    ffi.Int32,
+    ffi.Double,
+    ffi.Int32,
+    ffi.Pointer<MblAnimationOptions>,
+    ffi.Uint64,
+  )
+>()
+external void mbl_map_fit_bounds(
+  ffi.Pointer<MblMap> map,
+  ffi.Pointer<MblLatLngBounds> bounds,
+  double pad_top,
+  double pad_right,
+  double pad_bottom,
+  double pad_left,
+  int has_bearing,
+  double bearing,
+  int has_pitch,
+  double pitch,
+  int mode,
+  ffi.Pointer<MblAnimationOptions> animation,
+  int token,
+);
+
+@ffi.Native<
+  ffi.Int Function(
+    ffi.Pointer<MblMap>,
+    ffi.Pointer<MblLatLngBounds>,
+    ffi.Double,
+    ffi.Double,
+    ffi.Double,
+    ffi.Double,
+    ffi.Int32,
+    ffi.Double,
+    ffi.Int32,
+    ffi.Double,
+    ffi.Uint32,
+    ffi.Pointer<MblCameraOptions>,
+  )
+>()
+external int mbl_map_camera_for_lat_lng_bounds(
+  ffi.Pointer<MblMap> map,
+  ffi.Pointer<MblLatLngBounds> bounds,
+  double pad_top,
+  double pad_right,
+  double pad_bottom,
+  double pad_left,
+  int has_bearing,
+  double bearing,
+  int has_pitch,
+  double pitch,
+  int timeout_ms,
+  ffi.Pointer<MblCameraOptions> out_camera,
+);
+
+@ffi.Native<
+  ffi.Int Function(
+    ffi.Pointer<MblMap>,
+    ffi.Pointer<MblCameraOptions>,
+    ffi.Uint32,
+    ffi.Pointer<MblLatLngBounds>,
+  )
+>()
+external int mbl_map_lat_lng_bounds_for_camera(
+  ffi.Pointer<MblMap> map,
+  ffi.Pointer<MblCameraOptions> camera,
+  int timeout_ms,
+  ffi.Pointer<MblLatLngBounds> out_bounds,
+);
+
+@ffi.Native<
+  ffi.Void Function(ffi.Pointer<MblMap>, ffi.Pointer<MblBoundOptions>)
+>()
+external void mbl_map_set_bounds(
+  ffi.Pointer<MblMap> map,
+  ffi.Pointer<MblBoundOptions> bounds,
+);
+
+@ffi.Native<
+  ffi.Int Function(
+    ffi.Pointer<MblMap>,
+    ffi.Uint32,
+    ffi.Pointer<MblBoundOptions>,
+  )
+>()
+external int mbl_map_get_bounds(
+  ffi.Pointer<MblMap> map,
+  int timeout_ms,
+  ffi.Pointer<MblBoundOptions> out_bounds,
+);
+
+@ffi.Native<ffi.Void Function(ffi.Pointer<MblMap>, ffi.Int32)>()
+external void mbl_map_set_constrain_mode(ffi.Pointer<MblMap> map, int mode);
 
 @ffi.Native<
   ffi.Int Function(
@@ -197,6 +881,106 @@ external void mbl_map_remove_layer(
   ffi.Pointer<ffi.Char> id,
 );
 
+@ffi.Native<
+  ffi.Int Function(ffi.Pointer<MblMap>, ffi.Pointer<ffi.Char>, ffi.Uint32)
+>()
+external int mbl_map_has_image(
+  ffi.Pointer<MblMap> map,
+  ffi.Pointer<ffi.Char> id,
+  int timeout_ms,
+);
+
+@ffi.Native<ffi.Pointer<ffi.Char> Function(ffi.Pointer<MblMap>, ffi.Uint32)>()
+external ffi.Pointer<ffi.Char> mbl_map_get_image_ids(
+  ffi.Pointer<MblMap> map,
+  int timeout_ms,
+);
+
+@ffi.Native<
+  ffi.Pointer<ffi.Char> Function(
+    ffi.Pointer<MblMap>,
+    ffi.Pointer<ffi.Char>,
+    ffi.Uint32,
+  )
+>()
+external ffi.Pointer<ffi.Char> mbl_map_get_source_json(
+  ffi.Pointer<MblMap> map,
+  ffi.Pointer<ffi.Char> source_id,
+  int timeout_ms,
+);
+
+@ffi.Native<ffi.Pointer<ffi.Char> Function(ffi.Pointer<MblMap>, ffi.Uint32)>()
+external ffi.Pointer<ffi.Char> mbl_map_get_source_ids(
+  ffi.Pointer<MblMap> map,
+  int timeout_ms,
+);
+
+@ffi.Native<
+  ffi.Int Function(
+    ffi.Pointer<MblMap>,
+    ffi.Pointer<ffi.Char>,
+    ffi.Pointer<ffi.Char>,
+    ffi.Pointer<ffi.Char>,
+    ffi.Pointer<ffi.Char>,
+    ffi.Uint32,
+  )
+>()
+external int mbl_map_set_layer_property(
+  ffi.Pointer<MblMap> map,
+  ffi.Pointer<ffi.Char> layer_id,
+  ffi.Pointer<ffi.Char> name,
+  ffi.Pointer<ffi.Char> value_json,
+  ffi.Pointer<ffi.Char> err,
+  int err_len,
+);
+
+@ffi.Native<
+  ffi.Void Function(
+    ffi.Pointer<MblMap>,
+    ffi.Pointer<ffi.Char>,
+    ffi.Pointer<ffi.Char>,
+  )
+>()
+external void mbl_map_move_layer(
+  ffi.Pointer<MblMap> map,
+  ffi.Pointer<ffi.Char> layer_id,
+  ffi.Pointer<ffi.Char> before_id,
+);
+
+@ffi.Native<
+  ffi.Pointer<ffi.Char> Function(
+    ffi.Pointer<MblMap>,
+    ffi.Pointer<ffi.Char>,
+    ffi.Pointer<ffi.Char>,
+    ffi.Uint32,
+  )
+>()
+external ffi.Pointer<ffi.Char> mbl_map_get_layer_property(
+  ffi.Pointer<MblMap> map,
+  ffi.Pointer<ffi.Char> layer_id,
+  ffi.Pointer<ffi.Char> name,
+  int timeout_ms,
+);
+
+@ffi.Native<ffi.Pointer<ffi.Char> Function(ffi.Pointer<MblMap>, ffi.Uint32)>()
+external ffi.Pointer<ffi.Char> mbl_map_get_layer_ids(
+  ffi.Pointer<MblMap> map,
+  int timeout_ms,
+);
+
+@ffi.Native<
+  ffi.Pointer<ffi.Char> Function(
+    ffi.Pointer<MblMap>,
+    ffi.Pointer<ffi.Char>,
+    ffi.Uint32,
+  )
+>()
+external ffi.Pointer<ffi.Char> mbl_map_get_layer_json(
+  ffi.Pointer<MblMap> map,
+  ffi.Pointer<ffi.Char> layer_id,
+  int timeout_ms,
+);
+
 @ffi.Native<ffi.Void Function(ffi.Pointer<MblMap>, ffi.Pointer<ffi.Char>)>()
 external void mbl_map_remove_source(
   ffi.Pointer<MblMap> map,
@@ -248,6 +1032,7 @@ external void mbl_map_set_transition_options(
     ffi.Double,
     ffi.Double,
     ffi.Pointer<ffi.Char>,
+    ffi.Pointer<ffi.Char>,
     ffi.Uint32,
   )
 >()
@@ -258,7 +1043,162 @@ external ffi.Pointer<ffi.Char> mbl_map_query_rendered_features(
   double max_x,
   double max_y,
   ffi.Pointer<ffi.Char> layer_ids,
+  ffi.Pointer<ffi.Char> filter_json,
   int timeout_ms,
+);
+
+@ffi.Native<
+  ffi.Void Function(
+    ffi.Pointer<MblMap>,
+    ffi.Double,
+    ffi.Double,
+    ffi.Double,
+    ffi.Double,
+    ffi.Pointer<ffi.Char>,
+    ffi.Pointer<ffi.Char>,
+    ffi.Pointer<
+      ffi.NativeFunction<
+        ffi.Void Function(
+          ffi.Pointer<ffi.Void> user,
+          ffi.Pointer<ffi.Char> json,
+        )
+      >
+    >,
+    ffi.Pointer<ffi.Void>,
+  )
+>()
+external void mbl_map_query_rendered_features_async(
+  ffi.Pointer<MblMap> map,
+  double min_x,
+  double min_y,
+  double max_x,
+  double max_y,
+  ffi.Pointer<ffi.Char> layer_ids,
+  ffi.Pointer<ffi.Char> filter_json,
+  ffi.Pointer<
+    ffi.NativeFunction<
+      ffi.Void Function(ffi.Pointer<ffi.Void> user, ffi.Pointer<ffi.Char> json)
+    >
+  >
+  callback,
+  ffi.Pointer<ffi.Void> user,
+);
+
+@ffi.Native<
+  ffi.Pointer<ffi.Char> Function(
+    ffi.Pointer<MblMap>,
+    ffi.Pointer<ffi.Char>,
+    ffi.Pointer<ffi.Char>,
+    ffi.Pointer<ffi.Char>,
+    ffi.Uint32,
+  )
+>()
+external ffi.Pointer<ffi.Char> mbl_map_query_source_features(
+  ffi.Pointer<MblMap> map,
+  ffi.Pointer<ffi.Char> source_id,
+  ffi.Pointer<ffi.Char> source_layers,
+  ffi.Pointer<ffi.Char> filter_json,
+  int timeout_ms,
+);
+
+@ffi.Native<
+  ffi.Int32 Function(
+    ffi.Pointer<MblMap>,
+    ffi.Pointer<ffi.Char>,
+    ffi.Uint32,
+    ffi.Uint32,
+  )
+>()
+external int mbl_map_get_cluster_expansion_zoom(
+  ffi.Pointer<MblMap> map,
+  ffi.Pointer<ffi.Char> source_id,
+  int cluster_id,
+  int timeout_ms,
+);
+
+@ffi.Native<
+  ffi.Pointer<ffi.Char> Function(
+    ffi.Pointer<MblMap>,
+    ffi.Pointer<ffi.Char>,
+    ffi.Uint32,
+    ffi.Uint32,
+  )
+>()
+external ffi.Pointer<ffi.Char> mbl_map_get_cluster_children(
+  ffi.Pointer<MblMap> map,
+  ffi.Pointer<ffi.Char> source_id,
+  int cluster_id,
+  int timeout_ms,
+);
+
+@ffi.Native<
+  ffi.Pointer<ffi.Char> Function(
+    ffi.Pointer<MblMap>,
+    ffi.Pointer<ffi.Char>,
+    ffi.Uint32,
+    ffi.Uint32,
+    ffi.Uint32,
+    ffi.Uint32,
+  )
+>()
+external ffi.Pointer<ffi.Char> mbl_map_get_cluster_leaves(
+  ffi.Pointer<MblMap> map,
+  ffi.Pointer<ffi.Char> source_id,
+  int cluster_id,
+  int limit,
+  int offset,
+  int timeout_ms,
+);
+
+@ffi.Native<
+  ffi.Void Function(
+    ffi.Pointer<MblMap>,
+    ffi.Pointer<ffi.Char>,
+    ffi.Pointer<ffi.Char>,
+    ffi.Pointer<ffi.Char>,
+    ffi.Pointer<ffi.Char>,
+  )
+>()
+external void mbl_map_set_feature_state(
+  ffi.Pointer<MblMap> map,
+  ffi.Pointer<ffi.Char> source_id,
+  ffi.Pointer<ffi.Char> source_layer,
+  ffi.Pointer<ffi.Char> feature_id,
+  ffi.Pointer<ffi.Char> state_json,
+);
+
+@ffi.Native<
+  ffi.Pointer<ffi.Char> Function(
+    ffi.Pointer<MblMap>,
+    ffi.Pointer<ffi.Char>,
+    ffi.Pointer<ffi.Char>,
+    ffi.Pointer<ffi.Char>,
+    ffi.Uint32,
+  )
+>()
+external ffi.Pointer<ffi.Char> mbl_map_get_feature_state(
+  ffi.Pointer<MblMap> map,
+  ffi.Pointer<ffi.Char> source_id,
+  ffi.Pointer<ffi.Char> source_layer,
+  ffi.Pointer<ffi.Char> feature_id,
+  int timeout_ms,
+);
+
+@ffi.Native<
+  ffi.Void Function(
+    ffi.Pointer<MblMap>,
+    ffi.Pointer<ffi.Char>,
+    ffi.Pointer<ffi.Char>,
+    ffi.Pointer<ffi.Char>,
+    ffi.Pointer<ffi.Char>,
+  )
+>()
+external void mbl_map_remove_feature_state(
+  ffi.Pointer<MblMap> map,
+  ffi.Pointer<ffi.Char> source_id,
+  ffi.Pointer<ffi.Char> source_layer,
+  ffi.Pointer<ffi.Char> feature_id,
+  ffi.Pointer<ffi.Char> state_key,
 );
 
 @ffi.Native<ffi.Void Function(ffi.Pointer<ffi.Char>)>()
@@ -348,6 +1288,9 @@ external int mbl_map_current_d3d_handle(
 @ffi.Native<ffi.Int Function(ffi.Pointer<MblMap>)>()
 external int mbl_map_d3d_active(ffi.Pointer<MblMap> map);
 
+@ffi.Native<ffi.Int Function(ffi.Pointer<MblMap>)>()
+external int mbl_map_zero_copy_state(ffi.Pointer<MblMap> map);
+
 @ffi.Native<
   ffi.Int Function(
     ffi.Pointer<MblMap>,
@@ -413,6 +1356,7 @@ external void mbl_map_remove_model(
 @ffi.Native<
   ffi.Void Function(
     ffi.Pointer<MblMap>,
+    ffi.Pointer<ffi.Char>,
     ffi.Double,
     ffi.Double,
     ffi.Double,
@@ -422,6 +1366,7 @@ external void mbl_map_remove_model(
 >()
 external void mbl_map_add_test_model(
   ffi.Pointer<MblMap> map,
+  ffi.Pointer<ffi.Char> layer_id,
   double lat,
   double lng,
   double metres_per_unit,
@@ -442,5 +1387,144 @@ external int mbl_map_write_png(
 external void mbl_map_destroy(ffi.Pointer<MblMap> map);
 
 final class MblMap extends ffi.Opaque {}
+
+final class MblCameraOptions extends ffi.Struct {
+  @ffi.Int32()
+  external int has_center;
+
+  @ffi.Double()
+  external double center_lat;
+
+  @ffi.Double()
+  external double center_lng;
+
+  @ffi.Int32()
+  external int has_zoom;
+
+  @ffi.Double()
+  external double zoom;
+
+  @ffi.Int32()
+  external int has_bearing;
+
+  @ffi.Double()
+  external double bearing;
+
+  @ffi.Int32()
+  external int has_pitch;
+
+  @ffi.Double()
+  external double pitch;
+
+  @ffi.Int32()
+  external int has_roll;
+
+  @ffi.Double()
+  external double roll;
+
+  @ffi.Int32()
+  external int has_padding;
+
+  @ffi.Double()
+  external double padding_top;
+
+  @ffi.Double()
+  external double padding_right;
+
+  @ffi.Double()
+  external double padding_bottom;
+
+  @ffi.Double()
+  external double padding_left;
+
+  @ffi.Int32()
+  external int has_anchor;
+
+  @ffi.Double()
+  external double anchor_x;
+
+  @ffi.Double()
+  external double anchor_y;
+}
+
+final class MblAnimationOptions extends ffi.Struct {
+  @ffi.Int32()
+  external int has_duration;
+
+  @ffi.Uint32()
+  external int duration_ms;
+
+  @ffi.Int32()
+  external int has_easing;
+
+  @ffi.Double()
+  external double easing_x1;
+
+  @ffi.Double()
+  external double easing_y1;
+
+  @ffi.Double()
+  external double easing_x2;
+
+  @ffi.Double()
+  external double easing_y2;
+
+  @ffi.Int32()
+  external int has_speed;
+
+  @ffi.Double()
+  external double speed;
+
+  @ffi.Int32()
+  external int has_apex_zoom;
+
+  @ffi.Double()
+  external double apex_zoom;
+}
+
+final class MblLatLngBounds extends ffi.Struct {
+  @ffi.Double()
+  external double sw_lat;
+
+  @ffi.Double()
+  external double sw_lng;
+
+  @ffi.Double()
+  external double ne_lat;
+
+  @ffi.Double()
+  external double ne_lng;
+}
+
+final class MblBoundOptions extends ffi.Struct {
+  @ffi.Int32()
+  external int has_bounds;
+
+  external MblLatLngBounds bounds;
+
+  @ffi.Int32()
+  external int has_min_zoom;
+
+  @ffi.Double()
+  external double min_zoom;
+
+  @ffi.Int32()
+  external int has_max_zoom;
+
+  @ffi.Double()
+  external double max_zoom;
+
+  @ffi.Int32()
+  external int has_min_pitch;
+
+  @ffi.Double()
+  external double min_pitch;
+
+  @ffi.Int32()
+  external int has_max_pitch;
+
+  @ffi.Double()
+  external double max_pitch;
+}
 
 final class MblGlDmabufFrame extends ffi.Opaque {}
